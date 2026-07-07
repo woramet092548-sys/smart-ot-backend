@@ -1,0 +1,482 @@
+// ไฟล์: src/routes/upload.routes.js
+import express from 'express';
+import multer from 'multer';
+import xlsx from 'xlsx';
+import fs from 'fs';
+import { pool } from '../config/db.js';
+import { auth } from '../middleware/auth.js';
+import { allowRoles } from '../middleware/role.js';
+// [Phase 3.1] วันหยุดราชการไทย (สำหรับคิดวันหยุดนักขัตฤกษ์)
+import { isAnyHoliday } from '../config/holidays.js';
+
+const router = express.Router();
+const upload = multer({ dest: 'tmp/' });
+
+// [Phase 2.1.5] status ที่ HR ยกเลิก — skip ตอน import ซ้ำ
+const HR_CANCEL_STATUS = 'ยกเลิกโดย HR';
+
+// ─────────────────────────────────────────────────────────────
+// การตั้งค่า OT
+// [Phase 2.5] อัปเดตให้ตรงกับใบเบิกจ่ายจริง (ยืนยันกับอาจารย์ พ.ค. 69)
+//   - เวลาเลิกงานปกติ = 16:00 (เดิม 17:00) → วันธรรมดานับ OT จาก 16:00 เป็นต้นไป
+//   - วันหยุด = เหมาจ่าย 300 บาท/วัน (เดิมคิด 60 บาท/ชม.)
+// ─────────────────────────────────────────────────────────────
+const OT_CONFIG = {
+  WORK_END_TIME: '16:00',       // [Phase 2.5] เวลาเลิกงานปกติ
+  WEEKDAY_RATE: 50,             // บาท/ชม. วันธรรมดา
+  WEEKDAY_MAX_HOURS: 3,         // วันธรรมดาสูงสุด 3 ชม.
+
+  // ── วันหยุด ──
+  // [Phase 3.2] อาจารย์ยืนยันกฎ (พ.ค. 69):
+  //   - ทำครบ 5 ชม. → เหมา 300 บาท
+  //   - ทำไม่ครบ 5 ชม. → คิด ชม.ละ 60 บาท (ตามจริง)
+  //   - ไม่ถึง 1 ชม. → ไม่จ่าย (ปัดลงชั่วโมงเต็มด้วย Math.floor)
+  WEEKEND_MODE: 'HYBRID',       // [Phase 3.2] ลูกผสม: <5ชม คิด 60/ชม, ≥5ชม เหมา 300
+  WEEKEND_FLAT_RATE: 300,       // เหมาจ่ายเมื่อครบ 5 ชม.
+  WEEKEND_RATE: 60,             // บาท/ชม. เมื่อทำไม่ครบ 5 ชม.
+  WEEKEND_FULL_HOURS: 5,        // [Phase 3.2] ชม.ที่ถือว่า "ครบ" → เหมา
+  WEEKEND_MAX_HOURS: 5,         // เพดานชั่วโมงสูงสุด (cap)
+};
+
+const parseExcelTime = (rawTime) => {
+  if (rawTime === null || rawTime === undefined || rawTime === '') return null;
+  const num = Number(rawTime);
+  if (!isNaN(num) && num >= 0 && num < 1) {
+    const totalSeconds = Math.round(num * 86400);
+    const h = Math.floor(totalSeconds / 3600);
+    const m = Math.floor((totalSeconds % 3600) / 60);
+    return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
+  }
+  const strTime = String(rawTime).replace(/[^0-9:]/g, '');
+  const parts = strTime.split(':');
+  if (parts.length >= 2) {
+    let h = parts[0].padStart(2, '0');
+    let m = parts[1].padStart(2, '0');
+    if (h.length > 2) h = h.slice(-2);
+    if (m.length > 2) m = m.slice(0, 2);
+    return `${h}:${m}`;
+  }
+  return null;
+};
+
+// ─────────────────────────────────────────────────────────────
+// แปลงวันที่
+// [Phase 2.6] แก้บั๊ก: เดิมมี logic "เดาสลับวัน/เดือน" เมื่ออ่าน serial number
+//   ทำให้วันที่เพี้ยน (เช่น 1/2/2026 กลายเป็น พ.ค.) — ลบทิ้งแล้ว
+//   ตอนนี้บังคับอ่านทุกเซลล์เป็น "ข้อความ" ตั้งแต่ตอน readFile (cellText:true)
+//   จึงไม่มี serial number เข้ามาอีก → parse เป็น D/M/Y แบบไทยตรงๆ
+//   (ยังเผื่อ fallback serial ไว้ กันไฟล์แปลก แต่ "ไม่สลับวัน/เดือน")
+// ─────────────────────────────────────────────────────────────
+const parseExcelDate = (rawDate) => {
+  if (rawDate === null || rawDate === undefined || rawDate === '') return null;
+
+  const str = String(rawDate).trim();
+
+  // รูปแบบ ISO: YYYY-MM-DD
+  if (str.match(/^\d{4}-\d{2}-\d{2}/)) {
+    return str.substring(0, 10);
+  }
+
+  // รูปแบบไทย: D/M/Y (วัน/เดือน/ปี) — มาตรฐานหลักของระบบ
+  if (str.includes('/')) {
+    const parts = str.split('/');
+    if (parts.length === 3) {
+      const day = parts[0].padStart(2, '0');
+      const month = parts[1].padStart(2, '0');
+      let year = parseInt(parts[2], 10);
+      if (isNaN(year)) return null;
+      if (year > 2500) year -= 543;   // พ.ศ. → ค.ศ.
+      else if (year < 100) year += 2000;
+      // กันค่าผิดช่วง
+      if (Number(month) < 1 || Number(month) > 12) return null;
+      if (Number(day) < 1 || Number(day) > 31) return null;
+      return `${year}-${month}-${day}`;
+    }
+  }
+
+  // Fallback: เผื่อยังมี serial number หลุดเข้ามา (เช่นไฟล์ .xlsx แปลกๆ)
+  // [Phase 2.6] อ่าน serial ตรงๆ ตามจริง — ไม่สลับวัน/เดือนอีกต่อไป
+  const num = Number(rawDate);
+  if (!isNaN(num) && num > 10000) {
+    const ms = Math.round((num - 25569) * 86400 * 1000);
+    const d = new Date(ms);
+    const y = d.getUTCFullYear();
+    const mo = (d.getUTCMonth() + 1).toString().padStart(2, '0');
+    const da = d.getUTCDate().toString().padStart(2, '0');
+    return `${y}-${mo}-${da}`;
+  }
+
+  return null;
+};
+
+// ─────────────────────────────────────────────────────────────
+// คำนวณ OT
+// [Phase 2.5] วันธรรมดา: นับจาก 16:00 ตามจริง, ปัดลงชั่วโมงเต็ม (Math.floor), สูงสุด 3 ชม.
+// [Phase 2.5] วันหยุด: โหมด FLAT = ถ้ามีชั่วโมงทำงาน > 0 ได้ 300 เหมา (ไม่สนชั่วโมง)
+//             โหมด HOURLY = คิด hours × WEEKEND_RATE สูงสุด 5 ชม. (logic เดิม เผื่ออาจารย์เปลี่ยน)
+//   คืนค่า reason = เหตุผลถ้าไม่ได้ OT (เผื่อใช้แสดงใน "กดดูรายละเอียด" กลุ่ม C2)
+// ─────────────────────────────────────────────────────────────
+const calculateOT = (dateWork, timeStart, timeEnd) => {
+  const [y, mo, d] = dateWork.split('-').map(Number);
+  const dateObj = new Date(y, mo - 1, d);
+  if (isNaN(dateObj.getTime())) return null;
+
+  const dayOfWeek = dateObj.getDay();
+  // [Phase 3.1] วันหยุด = เสาร์/อาทิตย์ "หรือ" วันหยุดนักขัตฤกษ์ (เช็คจาก holidays.js)
+  const isWeekend = isAnyHoliday(dateObj);
+  const type = isWeekend ? 'วันหยุด' : 'วันธรรมดา';
+
+  // เวลาเริ่มนับ OT: วันหยุดนับจากเวลาเข้า, วันธรรมดานับจาก 16:00
+  const otStartTime = isWeekend ? timeStart : OT_CONFIG.WORK_END_TIME;
+  const [sH, sM] = otStartTime.split(':').map(Number);
+  const [eH, eM] = timeEnd.split(':').map(Number);
+  const start = new Date(0, 0, 0, sH, sM, 0);
+  const end = new Date(0, 0, 0, eH, eM, 0);
+
+  // ถ้าเวลาออก <= เวลาเริ่มนับ → ไม่มี OT
+  if (end <= start) {
+    return {
+      type,
+      hours: 0,
+      rate: isWeekend
+        ? (OT_CONFIG.WEEKEND_MODE === 'FLAT' ? OT_CONFIG.WEEKEND_FLAT_RATE : OT_CONFIG.WEEKEND_RATE)
+        : OT_CONFIG.WEEKDAY_RATE,
+      total: 0,
+      reason: isWeekend
+        ? 'เวลาออกไม่เกินเวลาเข้า'
+        : `เลิกงานไม่เกินเวลาเลิกปกติ (${OT_CONFIG.WORK_END_TIME})`,
+    };
+  }
+
+  // ชั่วโมงดิบ (ปัดลงเป็นชั่วโมงเต็ม ตามเดิม)
+  const diffMs = end.getTime() - start.getTime();
+  let hours = Math.floor(diffMs / (1000 * 60 * 60));
+  if (hours < 0) hours = 0;
+
+  if (isWeekend) {
+    // ── วันหยุด ──
+    // [Phase 3.2] cap ชั่วโมงไม่เกินเพดาน (5 ชม.)
+    if (hours > OT_CONFIG.WEEKEND_MAX_HOURS) hours = OT_CONFIG.WEEKEND_MAX_HOURS;
+
+    if (OT_CONFIG.WEEKEND_MODE === 'HYBRID') {
+      // [Phase 3.2] ลูกผสม: ครบ 5 ชม. = เหมา 300 / ไม่ครบ = ชม.×60 / ไม่ถึง 1 ชม. = 0
+      if (hours >= OT_CONFIG.WEEKEND_FULL_HOURS) {
+        return {
+          type, hours,
+          rate: OT_CONFIG.WEEKEND_FLAT_RATE,
+          total: OT_CONFIG.WEEKEND_FLAT_RATE,   // เหมา 300
+          reason: null,
+        };
+      } else {
+        return {
+          type, hours,
+          rate: OT_CONFIG.WEEKEND_RATE,
+          total: hours * OT_CONFIG.WEEKEND_RATE, // ชม.×60 (hours=0 → 0 บาท)
+          reason: hours > 0 ? null : 'ไม่มีชั่วโมงทำงานในวันหยุด (ไม่ถึง 1 ชม.)',
+        };
+      }
+    } else if (OT_CONFIG.WEEKEND_MODE === 'FLAT') {
+      // (สำรอง) เหมาจ่ายทุกกรณีที่มีชั่วโมง > 0
+      return {
+        type, hours,
+        rate: OT_CONFIG.WEEKEND_FLAT_RATE,
+        total: hours > 0 ? OT_CONFIG.WEEKEND_FLAT_RATE : 0,
+        reason: hours > 0 ? null : 'ไม่มีชั่วโมงทำงานในวันหยุด',
+      };
+    } else {
+      // (สำรอง) HOURLY: คิด ชม.×60 ทุกกรณี
+      return {
+        type, hours,
+        rate: OT_CONFIG.WEEKEND_RATE,
+        total: hours * OT_CONFIG.WEEKEND_RATE,
+        reason: hours > 0 ? null : 'ไม่มีชั่วโมงทำงานในวันหยุด',
+      };
+    }
+  } else {
+    // ── วันธรรมดา ──
+    // cap สูงสุด 3 ชม. แล้วคิด hours × 50
+    if (hours > OT_CONFIG.WEEKDAY_MAX_HOURS) hours = OT_CONFIG.WEEKDAY_MAX_HOURS;
+    return {
+      type,
+      hours,
+      rate: OT_CONFIG.WEEKDAY_RATE,
+      total: hours * OT_CONFIG.WEEKDAY_RATE,
+      reason: hours > 0 ? null : `เลิกงานไม่เกินเวลาเลิกปกติ (${OT_CONFIG.WORK_END_TIME})`,
+    };
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// [Phase 2.6] อ่านไฟล์ → rows (รองรับทั้ง .xlsx/.xls/.csv)
+//   - บังคับอ่านทุกเซลล์เป็นข้อความ (cellText:true, raw:false) กันบั๊ก serial number
+//   - CSV: จัดการ encoding ภาษาไทย (ลองอ่าน UTF-8 ก่อน, ถ้าเจอ � ลอง TIS-620)
+// ─────────────────────────────────────────────────────────────
+const readRowsFromFile = (filePath, originalName) => {
+  const ext = (originalName.split('.').pop() || '').toLowerCase();
+
+  let workbook;
+  if (ext === 'csv') {
+    // อ่าน CSV เป็น buffer ก่อน เพื่อจัดการ encoding ภาษาไทย
+    let content = fs.readFileSync(filePath, 'utf8');
+    // ถ้าเจออักขระเพี้ยน (�) แสดงว่าน่าจะเป็น TIS-620/Windows-874 → อ่านใหม่
+    if (content.includes('\uFFFD')) {
+      const buf = fs.readFileSync(filePath);
+      try {
+        // Node รองรับ 'latin1' เป็น fallback ให้ไบต์ไม่หาย แล้วให้ xlsx ตีความ
+        content = buf.toString('latin1');
+      } catch (e) {
+        // ใช้ utf8 เดิมถ้าแปลงไม่ได้
+      }
+    }
+    // ตัด BOM ถ้ามี (Excel มักใส่ BOM ตอน save CSV UTF-8)
+    if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
+    workbook = xlsx.read(content, { type: 'string', raw: false });
+  } else {
+    // .xlsx / .xls — บังคับอ่านเป็นข้อความ ไม่เอา serial number
+    workbook = xlsx.readFile(filePath, { cellText: true, cellDates: false, raw: false });
+  }
+
+  const sheetName = workbook.SheetNames[0];
+  // raw:false → ได้ค่าที่ฟอร์แมตเป็นข้อความ (วันที่เป็น string ตามที่เห็นในเซลล์)
+  return xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], {
+    raw: false,
+    defval: '',
+  });
+};
+
+// ─────────────────────────────────────────────────────────────
+// GET /api/upload/history
+// ─────────────────────────────────────────────────────────────
+router.get('/history', auth, allowRoles('hr', 'finance', 'admin'), async (req, res) => {
+  try {
+    const connection = await pool.getConnection();
+    const [rows] = await connection.query(`
+      SELECT
+        DATE_FORMAT(MIN(created_at), '%Y-%m-%d') AS import_date,
+        DATE_FORMAT(MIN(created_at), '%H:%i') AS import_time,
+        DATE_FORMAT(MIN(created_at), '%Y-%m-%d %H:%i') AS batch_key,
+        COUNT(*) AS total_records,
+        SUM(CASE WHEN hours > 0 THEN 1 ELSE 0 END) AS ot_count,
+        ROUND(SUM(hours), 2) AS total_hours,
+        ROUND(SUM(total), 2) AS total_amount
+      FROM ot_records
+      GROUP BY DATE_FORMAT(created_at, '%Y-%m-%d %H:%i')
+      ORDER BY MIN(created_at) DESC
+      LIMIT 20
+    `);
+    connection.release();
+    res.json(rows);
+  } catch (error) {
+    console.error('History Error:', error);
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการดึงประวัติ' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// POST /api/upload — Import Excel/CSV
+// [Phase 2.1] skip user ที่ปิดสิทธิ์
+// [Phase 2.1.5] skip record ที่ HR ยกเลิก
+// [Phase 2.4] skip วันที่พนักงานติดกิจกรรมพิเศษ
+// [Phase 2.6] รองรับ .csv + อ่านวันที่เป็นข้อความเสมอ (กันบั๊ก serial)
+// ⚠️ FIX: ใช้ DATE_FORMAT ใน SQL กัน timezone shift (toISOString ทำให้เพี้ยน 1 วัน)
+// ─────────────────────────────────────────────────────────────
+router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: 'กรุณาเลือกไฟล์' });
+
+    // [Phase 2.6] ตรวจนามสกุลไฟล์ รองรับ xlsx/xls/csv
+    const originalName = req.file.originalname || '';
+    const ext = (originalName.split('.').pop() || '').toLowerCase();
+    if (!['xlsx', 'xls', 'csv'].includes(ext)) {
+      fs.unlinkSync(req.file.path);
+      return res.status(400).json({ message: 'รองรับเฉพาะไฟล์ .xlsx, .xls หรือ .csv เท่านั้น' });
+    }
+
+    // [Phase 2.6] อ่านไฟล์ผ่าน helper (จัดการ csv + บังคับข้อความ)
+    const rawData = readRowsFromFile(req.file.path, originalName);
+    fs.unlinkSync(req.file.path);
+
+    if (rawData.length === 0) {
+      return res.status(400).json({ message: 'ไฟล์ว่างเปล่าหรืออ่านไม่ได้' });
+    }
+
+    const connection = await pool.getConnection();
+    const uploadedData = [];
+    const skippedRows = [];
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let skippedNoPermission = 0;
+    let skippedHrCancelled = 0;
+    let skippedSpecialEvent = 0; // [Phase 2.4]
+
+    try {
+      await connection.beginTransaction();
+
+      // [Phase 2.1] map สิทธิ์ทำ OT
+      const [permRows] = await connection.query("SELECT empId, can_do_ot FROM users");
+      const permissionMap = new Map();
+      for (const u of permRows) permissionMap.set(u.empId, u.can_do_ot);
+
+      // [Phase 2.1.5] set ของ record ที่ HR ยกเลิก
+      // ⚠️ FIX: ใช้ DATE_FORMAT แทน toISOString กัน timezone shift
+      const [cancelledRows] = await connection.query(
+        `SELECT empId, DATE_FORMAT(date_work, '%Y-%m-%d') AS date_work, time_start 
+         FROM ot_records WHERE status = ?`,
+        [HR_CANCEL_STATUS]
+      );
+      const cancelledSet = new Set();
+      for (const r of cancelledRows) {
+        cancelledSet.add(`${r.empId}|${r.date_work}|${r.time_start}`);
+      }
+
+      // [Phase 2.4] map ของกิจกรรมพิเศษ: key = empId|date → event_name
+      // ⚠️ FIX: ใช้ DATE_FORMAT แทน toISOString กัน timezone shift
+      const [eventRows] = await connection.query(
+        `SELECT empId, DATE_FORMAT(event_date, '%Y-%m-%d') AS event_date, event_name 
+         FROM special_events`
+      );
+      const eventMap = new Map();
+      for (const e of eventRows) {
+        eventMap.set(`${e.empId}|${e.event_date}`, e.event_name);
+      }
+
+      for (let i = 0; i < rawData.length; i++) {
+        const row = rawData[i];
+        const cleanRow = {};
+        for (const key in row) cleanRow[key.trim()] = row[key];
+
+        const empId = (cleanRow['รหัสพนักงาน'] || '').toString().trim();
+        const fullname = (cleanRow['ชื่อ-นามสกุล'] || '').toString().trim();
+
+        if (!empId) {
+          skippedRows.push({ row: i + 2, reason: 'ไม่มีรหัสพนักงาน' });
+          continue;
+        }
+
+        // [Phase 2.1] เช็คสิทธิ์ทำ OT
+        if (permissionMap.has(empId) && permissionMap.get(empId) === 0) {
+          skippedNoPermission++;
+          skippedRows.push({ row: i + 2, empId, reason: 'สิทธิ์ทำ OT ถูกปิดอยู่ (HR ปิดในระบบ)' });
+          continue;
+        }
+
+        const dateWork = parseExcelDate(cleanRow['วันที่']);
+        const timeStart = parseExcelTime(cleanRow['เวลาเข้า']);
+        const timeEnd = parseExcelTime(cleanRow['เวลาออก']);
+
+        if (!dateWork) {
+          skippedRows.push({ row: i + 2, empId, reason: `รูปแบบวันที่ไม่ถูกต้อง: ${cleanRow['วันที่']}` });
+          continue;
+        }
+        if (!timeStart || !timeEnd) {
+          skippedRows.push({ row: i + 2, empId, reason: 'รูปแบบเวลาไม่ถูกต้อง' });
+          continue;
+        }
+
+        // [Phase 2.4] เช็คกิจกรรมพิเศษ — ถ้าวันนี้ติดงานพิเศษ ให้ skip ไม่คิด OT
+        const eventKey = `${empId}|${dateWork}`;
+        if (eventMap.has(eventKey)) {
+          skippedSpecialEvent++;
+          skippedRows.push({
+            row: i + 2,
+            empId,
+            reason: `ติดกิจกรรมพิเศษ: ${eventMap.get(eventKey)} (${dateWork})`
+          });
+          continue;
+        }
+
+        // [Phase 2.1.5] เช็ค HR ยกเลิก
+        const key = `${empId}|${dateWork}|${timeStart}`;
+        if (cancelledSet.has(key)) {
+          skippedHrCancelled++;
+          skippedRows.push({ row: i + 2, empId, reason: `HR เคยยกเลิกรายการนี้แล้ว (${dateWork} ${timeStart})` });
+          continue;
+        }
+
+        const otResult = calculateOT(dateWork, timeStart, timeEnd);
+        if (!otResult) {
+          skippedRows.push({ row: i + 2, empId, reason: 'คำนวณ OT ไม่สำเร็จ' });
+          continue;
+        }
+
+        const [userRows] = await connection.query(
+          'SELECT id, fullname FROM users WHERE empId = ? LIMIT 1',
+          [empId]
+        );
+        const userId = userRows.length > 0 ? userRows[0].id : null;
+        const finalFullname = userRows.length > 0 && userRows[0].fullname
+          ? userRows[0].fullname
+          : fullname;
+
+        const [result] = await connection.query(
+          `INSERT INTO ot_records 
+            (user_id, empId, fullname, date_work, time_start, time_end, type, hours, rate, total, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'รออนุมัติ')
+           ON DUPLICATE KEY UPDATE
+            user_id = CASE WHEN status = ? THEN user_id ELSE VALUES(user_id) END,
+            fullname = CASE WHEN status = ? THEN fullname ELSE VALUES(fullname) END,
+            time_end = CASE WHEN status = ? THEN time_end ELSE VALUES(time_end) END,
+            type = CASE WHEN status = ? THEN type ELSE VALUES(type) END,
+            hours = CASE WHEN status = ? THEN hours ELSE VALUES(hours) END,
+            rate = CASE WHEN status = ? THEN rate ELSE VALUES(rate) END,
+            total = CASE WHEN status = ? THEN total ELSE VALUES(total) END`,
+          [
+            userId, empId, finalFullname, dateWork,
+            timeStart, timeEnd, otResult.type,
+            otResult.hours, otResult.rate, otResult.total,
+            HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS,
+            HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS,
+          ]
+        );
+
+        if (result.affectedRows === 1) insertedCount++;
+        else if (result.affectedRows === 2) updatedCount++;
+
+        uploadedData.push({
+          'รหัสพนักงาน': empId,
+          'ชื่อ-นามสกุล': finalFullname || '-',
+          'วันที่': dateWork,
+          'เวลาเข้า': timeStart,
+          'เวลาออก': timeEnd,
+          'ประเภท': otResult.type,
+          'ชั่วโมง': otResult.hours,
+          'เรท': otResult.rate,
+          'ยอดเงิน': otResult.total,
+        });
+      }
+
+      await connection.commit();
+      connection.release();
+
+      const baseMsg = `อัปโหลดสำเร็จ! เพิ่มใหม่ ${insertedCount} รายการ, อัปเดต ${updatedCount} รายการ`;
+      const permMsg = skippedNoPermission > 0 ? `, ข้าม ${skippedNoPermission} รายการ (สิทธิ์ทำ OT ปิด)` : '';
+      const hrMsg = skippedHrCancelled > 0 ? `, ข้าม ${skippedHrCancelled} รายการ (HR เคยยกเลิก)` : '';
+      const evtMsg = skippedSpecialEvent > 0 ? `, ข้าม ${skippedSpecialEvent} รายการ (ติดกิจกรรมพิเศษ)` : '';
+
+      res.json({
+        message: baseMsg + permMsg + hrMsg + evtMsg,
+        data: uploadedData,
+        summary: {
+          total: rawData.length,
+          inserted: insertedCount,
+          updated: updatedCount,
+          skipped: skippedRows.length,
+          skipped_no_permission: skippedNoPermission,
+          skipped_hr_cancelled: skippedHrCancelled,
+          skipped_special_event: skippedSpecialEvent, // [Phase 2.4]
+        },
+        skipped: skippedRows,
+      });
+    } catch (dbError) {
+      await connection.rollback();
+      connection.release();
+      console.error('DB Error:', dbError);
+      return res.status(500).json({ message: 'เกิดข้อผิดพลาดในการบันทึกฐานข้อมูล', error: dbError.message });
+    }
+  } catch (error) {
+    console.error('Upload Error:', error);
+    res.status(500).json({ message: 'เกิดข้อผิดพลาดในการอ่านไฟล์', error: error.message });
+  }
+});
+
+export default router;
