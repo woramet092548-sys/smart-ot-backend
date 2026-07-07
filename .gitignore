@@ -1,0 +1,19 @@
+﻿# dependencies
+node_modules/
+
+# env / secret (สำคัญ! กันรหัส DB / JWT secret หลุด)
+.env
+.env.local
+.env.*.local
+
+# logs
+*.log
+npm-debug.log*
+
+# uploads (ไฟล์ Excel ที่ผู้ใช้อัปโหลด — ไม่ควรเข้า git)
+uploads/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
