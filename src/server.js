@@ -1,9 +1,12 @@
+// [cleanup] โหลด .env เป็นอย่างแรก (เดิมพึ่ง records.routes.js → db.js ให้โหลดแทน ซึ่งเสี่ยงลืม)
+import "dotenv/config";
 import express from "express"; 
-import recordsRoutes from "./routes/records.routes.js";
 import app from "./app.js"; 
 import { pool } from "./config/db.js"; 
-import uploadRoutes from "./routes/upload.routes.js"; 
 import userRoutes from "./routes/users.js"; // ✅ 1. นำเข้า Route ของ User (เพิ่มใหม่)
+// [cleanup] เอาออก 2 ตัว (ซ้ำกับที่ mount ใน routes/index.js อยู่แล้ว):
+//   - records.routes.js ที่ /api/ot-records → ไม่เคยถูกเรียกจริง (index.js ตอบก่อนทุกครั้ง) และไม่มีเช็ก login
+//   - upload.routes.js ที่ /api/upload-excel → ซ้ำกับ /api/upload และหน้าเว็บไม่ได้ใช้
 
 const PORT = process.env.PORT || 5000;
 
@@ -11,8 +14,6 @@ const PORT = process.env.PORT || 5000;
 app.use("/uploads", express.static("uploads"));
 
 // ✅ เปิดใช้งาน API ต่างๆ
-app.use("/api/upload-excel", uploadRoutes);
-app.use("/api/ot-records", recordsRoutes);
 app.use("/api/users", userRoutes); // ✅ 2. เชื่อมต่อ Route /api/users (แก้ Error 404)
 
 const start = async () => {

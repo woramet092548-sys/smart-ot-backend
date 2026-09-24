@@ -3,9 +3,12 @@
 //   - draft → แก้ได้ / locked → ห้ามแก้
 //   - กฎ: รวมทั้งหมดไม่เกิน MAX_LINES บรรทัด (นับ \n + line-wrap ตาม CHARS_PER_LINE)
 import { query } from "../config/db.js";
+// [ฟอร์มราชการ] สร้าง PDF ใบภาระงานตามฟอร์มจริง
+import { buildDutyForm } from "../services/duty-form.service.js";
 
-// [Phase D] ค่าคงที่ตามฟอร์มจริง — ปรับตอนได้ฟอร์มสมบูรณ์จากอาจารย์
-const MAX_LINES = 18;        // ตารางในฟอร์มมี 18 แถว
+// [Phase D] ค่าคงที่ตามฟอร์มจริง
+// [ฟอร์มราชการ] ฟอร์มจริงจากอาจารย์มี 20 แถว (เดิมตั้งไว้ 18)
+const MAX_LINES = 20;        // ตารางในฟอร์มมี 20 แถว
 const CHARS_PER_LINE = 65;   // ตัวอักษร/บรรทัด (ช่อง 389px ฟอนต์ TH Sarabun 14pt)
 
 // ─────────────────────────────────────────────────────────────
@@ -145,10 +148,124 @@ export const saveMyDuty = async (req, res) => {
 };
 
 // ─────────────────────────────────────────────────────────────
+// [ฟอร์มราชการ] GET /api/duty/pdf?month=&year=&empId=   ← ดาวน์โหลดใบภาระงาน (PDF)
+//   - ยังไม่ยืนยัน (draft) → PDF มีลายน้ำ "ฉบับร่าง" (ใช้รีวิวก่อนกดยืนยัน)
+//   - ยืนยันแล้ว (locked) → PDF ตัวจริง
+//   - สิทธิ์: HR/การเงิน/admin ระบุ empId ของใครก็ได้ / คนอื่นได้แค่ของตัวเอง
+// ─────────────────────────────────────────────────────────────
+export const generateDutyForm = async (req, res) => {
+  try {
+    const { month, year } = req.query;
+    if (!month || !year) {
+      return res.status(400).json({ message: "ต้องระบุ month, year" });
+    }
+    const canSelectEmployee = ['hr', 'finance', 'admin'].includes(req.user.role);
+    const empId = canSelectEmployee && req.query.empId ? req.query.empId : req.user.empId;
+
+    const rows = await query(
+      `SELECT d.items, d.status, COALESCE(u.fullname, d.empId) AS fullname
+       FROM duty_reports d
+       LEFT JOIN users u ON u.empId = d.empId
+       WHERE d.empId = ? AND d.month = ? AND d.year = ?
+       LIMIT 1`,
+      [empId, month, year]
+    );
+    if (!rows.length) {
+      return res.status(404).json({ message: "ยังไม่มีการกรอกภาระงานของเดือนนี้" });
+    }
+
+    const row = rows[0];
+    const items = (typeof row.items === 'string' ? JSON.parse(row.items) : row.items) || [];
+    if (!items.length) {
+      return res.status(404).json({ message: "ภาระงานของเดือนนี้ยังว่างอยู่" });
+    }
+
+    const pdfBytes = await buildDutyForm({
+      fullname: row.fullname,
+      month,
+      year,
+      items,
+      isDraft: row.status !== 'locked',
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="duty_${empId}_${year}_${month}.pdf"`);
+    res.send(Buffer.from(pdfBytes));
+  } catch (err) {
+    console.error("generateDutyForm Error:", err);
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// [ปลดล็อก] GET /api/duty/all?month=&year=   ← รายการภาระงานของทุกคนในเดือนนั้น (HR/admin)
+//   ใช้แสดงตารางในหน้าภาระงาน ให้ HR/admin เห็นว่าใครยืนยันแล้ว + กดปลดล็อกได้
+// ─────────────────────────────────────────────────────────────
+export const listDutyReports = async (req, res) => {
+  try {
+    const { month, year } = req.query;
+    if (!month || !year) {
+      return res.status(400).json({ message: "ต้องระบุ month, year" });
+    }
+    const rows = await query(
+      `SELECT d.empId, COALESCE(u.fullname, d.empId) AS fullname,
+              d.status, d.total_lines, d.locked_at, d.updated_at
+       FROM duty_reports d
+       LEFT JOIN users u ON u.empId = d.empId
+       WHERE d.month = ? AND d.year = ?
+       ORDER BY d.empId ASC`,
+      [month, year]
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error("listDutyReports Error:", err);
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// [ปลดล็อก] POST /api/duty/unlock   ← ปลดล็อกภาระงานที่ยืนยันแล้ว (HR/admin)
+//   body: { empId, month, year }
+//   - locked → draft (พนักงานกลับไปแก้ไขได้ แล้วกดยืนยันใหม่)
+// ─────────────────────────────────────────────────────────────
+export const unlockDuty = async (req, res) => {
+  try {
+    const { empId, month, year } = req.body;
+    if (!empId || !month || !year) {
+      return res.status(400).json({ message: "ต้องระบุ empId, month, year" });
+    }
+
+    const existing = await query(
+      `SELECT id, status FROM duty_reports
+       WHERE empId = ? AND month = ? AND year = ? LIMIT 1`,
+      [empId, month, year]
+    );
+    if (!existing.length) {
+      return res.status(404).json({ message: "ไม่พบภาระงานของพนักงานคนนี้ในเดือนที่เลือก" });
+    }
+    if (existing[0].status !== 'locked') {
+      return res.status(400).json({ message: "ภาระงานนี้ยังไม่ได้ยืนยัน (แก้ไขได้อยู่แล้ว)" });
+    }
+
+    await query(
+      `UPDATE duty_reports SET status = 'draft', locked_at = NULL WHERE id = ?`,
+      [existing[0].id]
+    );
+    // เก็บ log ไว้ดูใน terminal ว่าใครปลดล็อก
+    console.log(`[duty] ${req.user.empId} (${req.user.role}) ปลดล็อกภาระงาน ${empId} เดือน ${month}/${year}`);
+
+    res.json({ message: `ปลดล็อกภาระงานของ ${empId} เรียบร้อย — พนักงานแก้ไขได้แล้ว`, status: 'draft' });
+  } catch (err) {
+    console.error("unlockDuty Error:", err);
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
 // POST /api/duty/lock   ← ยืนยันส่ง (lock ห้ามแก้)
 //   body: { month, year }
 //   - ต้องมี row อยู่ก่อน (เรียก save ก่อน lock)
-//   - lock แล้วแก้ไม่ได้ (ยกเว้น Admin reset — ทีหลัง)
+//   - lock แล้วแก้ไม่ได้ (ยกเว้น HR/admin กดปลดล็อก → unlockDuty)
 // ─────────────────────────────────────────────────────────────
 export const lockMyDuty = async (req, res) => {
   try {

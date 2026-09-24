@@ -8,6 +8,8 @@ import { auth } from '../middleware/auth.js';
 import { allowRoles } from '../middleware/role.js';
 // [Phase 3.1] วันหยุดราชการไทย (สำหรับคิดวันหยุดนักขัตฤกษ์)
 import { isAnyHoliday } from '../config/holidays.js';
+// [17:00] กฎ OT ย้ายไปไว้ที่ config/ot-rules.js (ใช้ร่วมกับใบขวาง)
+import { OT_CONFIG } from '../config/ot-rules.js';
 
 const router = express.Router();
 const upload = multer({ dest: 'tmp/' });
@@ -16,27 +18,9 @@ const upload = multer({ dest: 'tmp/' });
 const HR_CANCEL_STATUS = 'ยกเลิกโดย HR';
 
 // ─────────────────────────────────────────────────────────────
-// การตั้งค่า OT
-// [Phase 2.5] อัปเดตให้ตรงกับใบเบิกจ่ายจริง (ยืนยันกับอาจารย์ พ.ค. 69)
-//   - เวลาเลิกงานปกติ = 16:00 (เดิม 17:00) → วันธรรมดานับ OT จาก 16:00 เป็นต้นไป
-//   - วันหยุด = เหมาจ่าย 300 บาท/วัน (เดิมคิด 60 บาท/ชม.)
+// การตั้งค่า OT → [17:00] ย้ายไปอยู่ที่ src/config/ot-rules.js แล้ว
+//   (เวลาเลิกงานปกติตอนนี้ = 17:00 ตามที่อาจารย์ยืนยัน)
 // ─────────────────────────────────────────────────────────────
-const OT_CONFIG = {
-  WORK_END_TIME: '16:00',       // [Phase 2.5] เวลาเลิกงานปกติ
-  WEEKDAY_RATE: 50,             // บาท/ชม. วันธรรมดา
-  WEEKDAY_MAX_HOURS: 3,         // วันธรรมดาสูงสุด 3 ชม.
-
-  // ── วันหยุด ──
-  // [Phase 3.2] อาจารย์ยืนยันกฎ (พ.ค. 69):
-  //   - ทำครบ 5 ชม. → เหมา 300 บาท
-  //   - ทำไม่ครบ 5 ชม. → คิด ชม.ละ 60 บาท (ตามจริง)
-  //   - ไม่ถึง 1 ชม. → ไม่จ่าย (ปัดลงชั่วโมงเต็มด้วย Math.floor)
-  WEEKEND_MODE: 'HYBRID',       // [Phase 3.2] ลูกผสม: <5ชม คิด 60/ชม, ≥5ชม เหมา 300
-  WEEKEND_FLAT_RATE: 300,       // เหมาจ่ายเมื่อครบ 5 ชม.
-  WEEKEND_RATE: 60,             // บาท/ชม. เมื่อทำไม่ครบ 5 ชม.
-  WEEKEND_FULL_HOURS: 5,        // [Phase 3.2] ชม.ที่ถือว่า "ครบ" → เหมา
-  WEEKEND_MAX_HOURS: 5,         // เพดานชั่วโมงสูงสุด (cap)
-};
 
 const parseExcelTime = (rawTime) => {
   if (rawTime === null || rawTime === undefined || rawTime === '') return null;
@@ -111,7 +95,7 @@ const parseExcelDate = (rawDate) => {
 
 // ─────────────────────────────────────────────────────────────
 // คำนวณ OT
-// [Phase 2.5] วันธรรมดา: นับจาก 16:00 ตามจริง, ปัดลงชั่วโมงเต็ม (Math.floor), สูงสุด 3 ชม.
+// [Phase 2.5] วันธรรมดา: นับจาก WORK_END_TIME (17:00) ตามจริง, ปัดลงชั่วโมงเต็ม (Math.floor), สูงสุด 3 ชม.
 // [Phase 2.5] วันหยุด: โหมด FLAT = ถ้ามีชั่วโมงทำงาน > 0 ได้ 300 เหมา (ไม่สนชั่วโมง)
 //             โหมด HOURLY = คิด hours × WEEKEND_RATE สูงสุด 5 ชม. (logic เดิม เผื่ออาจารย์เปลี่ยน)
 //   คืนค่า reason = เหตุผลถ้าไม่ได้ OT (เผื่อใช้แสดงใน "กดดูรายละเอียด" กลุ่ม C2)
@@ -126,7 +110,7 @@ const calculateOT = (dateWork, timeStart, timeEnd) => {
   const isWeekend = isAnyHoliday(dateObj);
   const type = isWeekend ? 'วันหยุด' : 'วันธรรมดา';
 
-  // เวลาเริ่มนับ OT: วันหยุดนับจากเวลาเข้า, วันธรรมดานับจาก 16:00
+  // เวลาเริ่มนับ OT: วันหยุดนับจากเวลาเข้า, วันธรรมดานับจาก WORK_END_TIME (17:00)
   const otStartTime = isWeekend ? timeStart : OT_CONFIG.WORK_END_TIME;
   const [sH, sM] = otStartTime.split(':').map(Number);
   const [eH, eM] = timeEnd.split(':').map(Number);
@@ -209,28 +193,42 @@ const calculateOT = (dateWork, timeStart, timeEnd) => {
 // ─────────────────────────────────────────────────────────────
 // [Phase 2.6] อ่านไฟล์ → rows (รองรับทั้ง .xlsx/.xls/.csv)
 //   - บังคับอ่านทุกเซลล์เป็นข้อความ (cellText:true, raw:false) กันบั๊ก serial number
-//   - CSV: จัดการ encoding ภาษาไทย (ลองอ่าน UTF-8 ก่อน, ถ้าเจอ � ลอง TIS-620)
+//
+// [CSV fix] แก้บั๊ก CSV 2 จุด (เทสแล้วว่าของเดิมพังจริง):
+//   1) CSV ที่ Excel ไทย save แบบ "CSV (Comma delimited)" เป็นภาษาไทยแบบ Windows-874 (ANSI)
+//      เดิมอ่านด้วย latin1 → หัวคอลัมน์ภาษาไทยเพี้ยน → ทุกแถวถูกข้าม "ไม่มีรหัสพนักงาน"
+//      → ตอนนี้ถอดด้วย TextDecoder('windows-874') ได้ภาษาไทยถูกต้อง
+//   2) เดิม xlsx "เดาชนิดข้อมูล" ใน CSV เอง → วันที่ปี พ.ศ. เช่น 1/5/2569 กลายเป็น 1/5/69 → ปี 2069
+//      → ตอนนี้ใส่ raw:true ให้อ่านทุกช่องเป็นข้อความตรงตามไฟล์ แล้วให้ parseExcelDate แปลงเอง
 // ─────────────────────────────────────────────────────────────
+
+// [CSV fix] แปลงไบต์ของไฟล์ CSV → ข้อความ (รองรับ UTF-8 และภาษาไทย Windows-874)
+const decodeCsvBuffer = (buf) => {
+  // ลอง UTF-8 ก่อน (Excel "CSV UTF-8", Google Sheets, LibreOffice)
+  const utf8Text = new TextDecoder('utf-8').decode(buf);
+  if (!utf8Text.includes('\uFFFD')) return utf8Text;
+
+  // เจออักขระ � แปลว่าไม่ใช่ UTF-8 → น่าจะเป็นภาษาไทยแบบ Windows-874 (ANSI)
+  try {
+    return new TextDecoder('windows-874').decode(buf);
+  } catch (e) {
+    // Node บางรุ่นไม่มีชุดภาษาเต็ม → ใช้ผล UTF-8 เดิมไปก่อน
+    console.warn('อ่าน CSV แบบ windows-874 ไม่ได้:', e.message);
+    return utf8Text;
+  }
+};
+
 const readRowsFromFile = (filePath, originalName) => {
   const ext = (originalName.split('.').pop() || '').toLowerCase();
 
   let workbook;
   if (ext === 'csv') {
-    // อ่าน CSV เป็น buffer ก่อน เพื่อจัดการ encoding ภาษาไทย
-    let content = fs.readFileSync(filePath, 'utf8');
-    // ถ้าเจออักขระเพี้ยน (�) แสดงว่าน่าจะเป็น TIS-620/Windows-874 → อ่านใหม่
-    if (content.includes('\uFFFD')) {
-      const buf = fs.readFileSync(filePath);
-      try {
-        // Node รองรับ 'latin1' เป็น fallback ให้ไบต์ไม่หาย แล้วให้ xlsx ตีความ
-        content = buf.toString('latin1');
-      } catch (e) {
-        // ใช้ utf8 เดิมถ้าแปลงไม่ได้
-      }
-    }
+    // [CSV fix] อ่านเป็นไบต์ก่อน แล้วถอดภาษาไทยให้ถูก encoding
+    let content = decodeCsvBuffer(fs.readFileSync(filePath));
     // ตัด BOM ถ้ามี (Excel มักใส่ BOM ตอน save CSV UTF-8)
     if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
-    workbook = xlsx.read(content, { type: 'string', raw: false });
+    // [CSV fix] raw:true = ไม่ให้ xlsx เดาวันที่/ตัวเลขเอง (กันปี พ.ศ. เพี้ยน + กันเลข 0 นำหน้าหาย)
+    workbook = xlsx.read(content, { type: 'string', raw: true });
   } else {
     // .xlsx / .xls — บังคับอ่านเป็นข้อความ ไม่เอา serial number
     workbook = xlsx.readFile(filePath, { cellText: true, cellDates: false, raw: false });
@@ -298,6 +296,16 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
 
     if (rawData.length === 0) {
       return res.status(400).json({ message: 'ไฟล์ว่างเปล่าหรืออ่านไม่ได้' });
+    }
+
+    // [CSV fix] เช็กหัวคอลัมน์ก่อน — ถ้าไม่เจอ "รหัสพนักงาน" แจ้งชัด ๆ แทนการข้ามทุกแถวเงียบ ๆ
+    //   (เช่น หัวตารางพิมพ์ไม่ตรง, หรือ CSV ใช้ ; คั่นแทน ,)
+    const headers = Object.keys(rawData[0]).map((h) => h.trim());
+    if (!headers.includes('รหัสพนักงาน')) {
+      return res.status(400).json({
+        message: `ไม่พบคอลัมน์ "รหัสพนักงาน" ในไฟล์ — หัวตารางที่อ่านได้: ${headers.join(', ')} ` +
+                 '(ต้องมีคอลัมน์: รหัสพนักงาน, ชื่อ-นามสกุล, วันที่, เวลาเข้า, เวลาออก)',
+      });
     }
 
     const connection = await pool.getConnection();

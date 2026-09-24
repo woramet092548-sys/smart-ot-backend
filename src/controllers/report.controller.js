@@ -1,6 +1,9 @@
-// [Phase 3] service วางข้อมูลทับฟอร์มจริง
-import { buildDatetimeReport } from "../services/pdf-form.service.js";
-import PDFDocument from "pdfkit";
+// [ฟอร์มราชการ] ใบลงเวลา — สร้างด้วย pdfmake ตามฟอร์มจริงของอาจารย์ (+ รูปลายเซ็น)
+import { buildDatetimeReport, loadSignatureImage } from "../services/pdf-form.service.js";
+// [ฟอร์มราชการ] ใบขวาง (หลักฐานการเบิกจ่าย) — pdfmake แนวนอน
+import { buildPaymentForm } from "../services/payment-form.service.js";
+// [แก้ pdfkit → pdf-lib] service สร้างรายงานสรุปด้วย pdf-lib + ฟอนต์ไทย
+import { buildSummaryReport } from "../services/report-summary.service.js";
 import ExcelJS from "exceljs";
 import { query } from "../config/db.js";
 import fs from "fs";
@@ -41,13 +44,17 @@ const fetchApprovedOTByUser = async (empId, month, year) => {
   return rows;
 };
 
-// สร้างรายงาน PDF
+// ─────────────────────────────────────────────────────────────
+// สร้างรายงาน PDF (สรุป OT)
+//   [แก้ pdfkit → pdf-lib] เดิมใช้ pdfkit วาดเอง → ภาษาไทยเพี้ยน
+//   ตอนนี้เรียก buildSummaryReport() ที่ฝังฟอนต์ TH Sarabun แล้ว
+//   ตรรกะสิทธิ์เหมือนเดิม: HR/การเงิน/admin เห็นทุกคน, พนักงานเห็นแค่ตัวเอง
+// ─────────────────────────────────────────────────────────────
 export const generateOTReportPDF = async (req, res) => {
   try {
-    const { month, year, report_type } = req.query;
+    const { month, year } = req.query;
     const isHRorFinance = ['hr', 'finance', 'admin'].includes(req.user.role);
 
-    // HR/การเงิน เห็นทุกคน, พนักงานเห็นแค่ตัวเอง
     const otData = isHRorFinance
       ? await fetchApprovedOTAll(month, year)
       : await fetchApprovedOTByUser(req.user.empId, month, year);
@@ -58,67 +65,22 @@ export const generateOTReportPDF = async (req, res) => {
     const totalHours = otData.reduce((sum, o) => sum + Number(o.hours || 0), 0);
     const totalAmount = otData.reduce((sum, o) => sum + Number(o.total || 0), 0);
 
-    const doc = new PDFDocument({ margin: 40 });
-    const fileName = `OT_Report_${year}_${month}_${Date.now()}.pdf`;
-    const filePath = path.join("tmp", fileName);
-    fs.mkdirSync("tmp", { recursive: true });
-
-    const writeStream = fs.createWriteStream(filePath);
-    doc.pipe(writeStream);
-
-    // หัวเอกสาร
-    doc.fontSize(18).text("รายงานเบิกค่าทำงานล่วงเวลา (OT)", { align: "center" });
-    doc.moveDown(0.5);
-    doc.fontSize(12).text(`เดือน: ${month}/${year}`, { align: "center" });
-    doc.moveDown();
-
-    if (isHRorFinance) {
-      // สรุปรายคน
-      const byEmp = {};
-      otData.forEach(r => {
-        if (!byEmp[r.empId]) byEmp[r.empId] = { fullname: r.fullname, rows: [], hours: 0, total: 0 };
-        byEmp[r.empId].rows.push(r);
-        byEmp[r.empId].hours += Number(r.hours || 0);
-        byEmp[r.empId].total += Number(r.total || 0);
-      });
-
-      Object.values(byEmp).forEach(emp => {
-        doc.fontSize(12).text(`พนักงาน: ${emp.fullname}`, { underline: true });
-        doc.fontSize(9).text("วันที่ | ประเภท | เวลาเริ่ม | เวลาเลิก | ชั่วโมง | อัตรา | รวม(บาท)");
-        emp.rows.forEach(r => {
-          const d = new Date(r.date_work).toLocaleDateString('th-TH');
-          doc.text(`${d} | ${r.type || '-'} | ${r.time_start} | ${r.time_end} | ${r.hours} | ${r.rate} | ${r.total}`);
-        });
-        doc.text(`รวม: ${emp.hours.toFixed(2)} ชม. | ${emp.total.toFixed(2)} บาท`, { bold: true });
-        doc.moveDown();
-      });
-    } else {
-      doc.fontSize(10).text("วันที่ | ประเภท | เวลาเริ่ม | เวลาเลิก | ชั่วโมง | อัตรา | รวม(บาท)", { underline: true });
-      doc.moveDown(0.3);
-      otData.forEach(r => {
-        const d = new Date(r.date_work).toLocaleDateString('th-TH');
-        doc.text(`${d} | ${r.type || '-'} | ${r.time_start} | ${r.time_end} | ${r.hours} | ${r.rate} | ${r.total}`);
-      });
-    }
-
-    doc.moveDown();
-    doc.fontSize(12).text(`รวมชั่วโมงทั้งหมด: ${totalHours.toFixed(2)} ชั่วโมง`);
-    doc.text(`รวมจำนวนเงิน: ${totalAmount.toFixed(2)} บาท`);
-
-    doc.end();
-
-    writeStream.on("finish", () => {
-      res.download(filePath, fileName, () => {
-        setTimeout(() => fs.unlinkSync(filePath), 5000);
-      });
+    // สร้าง PDF ด้วย pdf-lib (ฟอนต์ไทยไม่เพี้ยน) — คืน bytes ส่งกลับตรง ไม่ต้องเขียนไฟล์ tmp
+    const pdfBytes = await buildSummaryReport({
+      month, year, isHRorFinance, otData, totalHours, totalAmount,
     });
+
+    const fileName = `OT_Report_${year}_${month}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(Buffer.from(pdfBytes));
   } catch (err) {
     console.error("PDF Error:", err);
     res.status(500).json({ message: err.message });
   }
 };
 
-// สร้างรายงาน Excel
+// สร้างรายงาน Excel (คงเดิม — ExcelJS รองรับภาษาไทยอยู่แล้ว)
 export const generateOTReportExcel = async (req, res) => {
   try {
     const { month, year } = req.query;
@@ -149,7 +111,6 @@ export const generateOTReportExcel = async (req, res) => {
     ];
 
     // Style header
-    sheet.getRow(1).font = { bold: true };
     sheet.getRow(1).fill = {
       type: 'pattern', pattern: 'solid',
       fgColor: { argb: 'FF1D4ED8' }
@@ -189,42 +150,49 @@ export const generateOTReportExcel = async (req, res) => {
 };
 
 // ════════════════════════════════════════════
-// [Phase 3] ออกใบลงเวลาปฏิบัติงาน (วางทับฟอร์มจริง)
+// [ฟอร์มราชการ] ออกใบลงเวลาปฏิบัติงาน
 //   GET /api/report/datetime-form?empId=&month=&year=
-//   - เลือกพนักงาน 1 คน + เดือน/ปี → ดึง record → วางลงฟอร์ม → ดาวน์โหลด
-//   - ⚠️ [ชั่วคราว] ดึงทุก status (ยังไม่มี flow approve) — ภายหลังจำกัดเป็น 'อนุมัติ'
+//   - เลือกพนักงาน 1 คน + เดือน/ปี → ดึง record → สร้างฟอร์ม → ดาวน์โหลด
+//   - ดึงเฉพาะ status 'อนุมัติ' (ผอ. อนุมัติแล้ว = จบ flow Phase E)
+//   - สิทธิ์: HR/การเงิน/admin เลือกพนักงานคนไหนก็ได้ / คนอื่นได้แค่ของตัวเองเท่านั้น
+//     (เดิมไม่เช็ก → user แก้ empId ใน URL แล้วโหลดของคนอื่นได้)
 // ════════════════════════════════════════════
 export const generateDatetimeForm = async (req, res) => {
   try {
-    const { empId, month, year } = req.query;
+    const { month, year } = req.query;
+    const canSelectEmployee = ['hr', 'finance', 'admin'].includes(req.user.role);
+    const empId = canSelectEmployee ? req.query.empId : req.user.empId;
     if (!empId || !month || !year) {
       return res.status(400).json({ message: "ต้องระบุ empId, month, year" });
     }
 
-    // ดึงข้อมูลพนักงาน + record ของเดือนนั้น
+    // ดึงข้อมูลพนักงาน (ชื่อ + ไฟล์ลายเซ็น)
     const userRows = await query(
-      "SELECT empId, fullname FROM users WHERE empId = ? LIMIT 1",
+      "SELECT empId, fullname, signature_path FROM users WHERE empId = ? LIMIT 1",
       [empId]
     );
     const fullname = userRows.length ? userRows[0].fullname : empId;
 
-    // ⚠️ [Phase 3 ชั่วคราว] ดึงทุก status — ภายหลังเพิ่ม AND status='อนุมัติ'
+    // ดึงเฉพาะรายการที่ ผอ. อนุมัติแล้ว
     const records = await query(
       `SELECT date_work, time_start, time_end, type, hours, total, status
        FROM ot_records
        WHERE empId = ?
          AND MONTH(date_work) = ?
          AND YEAR(date_work) = ?
-         AND status != 'ยกเลิกโดย HR'
+         AND status = 'อนุมัติ'
        ORDER BY date_work ASC`,
       [empId, month, year]
     );
 
     if (!records.length) {
-      return res.status(404).json({ message: "ไม่พบข้อมูล OT ของพนักงานคนนี้ในเดือนที่เลือก" });
+      return res.status(404).json({ message: "ไม่พบข้อมูล OT ที่อนุมัติแล้วของพนักงานคนนี้ในเดือนที่เลือก" });
     }
 
-    const pdfBytes = await buildDatetimeReport({ fullname, month, year, records });
+    // รูปลายเซ็น (ถ้าพนักงานยังไม่อัปโหลด → null → ช่องลายมือชื่อเว้นว่าง)
+    const signature = loadSignatureImage(userRows[0]?.signature_path);
+
+    const pdfBytes = await buildDatetimeReport({ fullname, month, year, records, signature });
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition',
@@ -236,7 +204,62 @@ export const generateDatetimeForm = async (req, res) => {
   }
 };
 
+// ════════════════════════════════════════════
+// [ฟอร์มราชการ] ออกใบขวาง (หลักฐานการเบิกจ่ายเงินค่าตอบแทนฯ)
+//   GET /api/report/payment-form?month=&year=&empId=
+//     - empId=ALL → ทุกคนที่มี OT อนุมัติแล้วในเดือนนั้น (ไฟล์เดียว คนละหน้า)
+//     - empId=<รหัส> → คนเดียว
+//   - ดึงเฉพาะ status 'อนุมัติ'
+//   - สิทธิ์: HR/การเงิน/admin เลือกใครก็ได้ (รวม ALL) / คนอื่นได้แค่ของตัวเอง
+// ════════════════════════════════════════════
+export const generatePaymentForm = async (req, res) => {
+  try {
+    const { month, year } = req.query;
+    const canSelectEmployee = ['hr', 'finance', 'admin'].includes(req.user.role);
+    const empId = canSelectEmployee ? req.query.empId : req.user.empId;
+    if (!empId || !month || !year) {
+      return res.status(400).json({ message: "ต้องระบุ empId, month, year" });
+    }
+    const isAll = empId === 'ALL';
+
+    const rows = await query(
+      `SELECT r.empId, COALESCE(u.fullname, r.fullname, r.empId) AS fullname,
+              r.date_work, r.time_start, r.time_end, r.type, r.hours, r.rate, r.total
+       FROM ot_records r
+       LEFT JOIN users u ON r.empId = u.empId
+       WHERE r.status = 'อนุมัติ'
+         AND MONTH(r.date_work) = ?
+         AND YEAR(r.date_work) = ?
+         ${isAll ? '' : 'AND r.empId = ?'}
+       ORDER BY r.empId ASC, r.date_work ASC`,
+      isAll ? [month, year] : [month, year, empId]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({ message: "ไม่พบข้อมูล OT ที่อนุมัติแล้วในเดือนที่เลือก" });
+    }
+
+    // จัดกลุ่มรายคน (เรียงตามรหัสพนักงาน)
+    const byEmp = new Map();
+    for (const r of rows) {
+      if (!byEmp.has(r.empId)) byEmp.set(r.empId, { empId: r.empId, fullname: r.fullname, records: [] });
+      byEmp.get(r.empId).records.push(r);
+    }
+
+    const pdfBytes = await buildPaymentForm({ month, year, employees: [...byEmp.values()] });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition',
+      `attachment; filename="payment_${isAll ? 'ALL' : empId}_${year}_${month}.pdf"`);
+    res.send(Buffer.from(pdfBytes));
+  } catch (err) {
+    console.error("generatePaymentForm Error:", err);
+    res.status(500).json({ message: err.message });
+  }
+};
+
 // [Phase 3] ดึงรายชื่อพนักงานที่มี record ในเดือน (สำหรับ dropdown เลือกคนในหน้า Report)
+//   [ฟอร์มราชการ] เปลี่ยนเป็นเฉพาะคนที่มี OT 'อนุมัติ' แล้ว (ให้ตรงกับที่ฟอร์มดึงได้จริง)
 export const listEmployeesWithOT = async (req, res) => {
   try {
     const { month, year } = req.query;
@@ -245,7 +268,7 @@ export const listEmployeesWithOT = async (req, res) => {
        FROM ot_records r
        LEFT JOIN users u ON r.empId = u.empId
        WHERE MONTH(r.date_work) = ? AND YEAR(r.date_work) = ?
-         AND r.status != 'ยกเลิกโดย HR'
+         AND r.status = 'อนุมัติ'
        ORDER BY r.empId ASC`,
       [month, year]
     );
