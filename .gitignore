@@ -5,7 +5,7 @@ node_modules/
 .env
 .env.local
 .env.*.local
-.env.example
+# (.env.example ไม่ใส่ไว้ตรงนี้ — ไฟล์นี้ไม่มีรหัสจริง ตั้งใจให้ขึ้น git เป็นตัวอย่างรายชื่อตัวแปร)
 
 # logs
 *.log

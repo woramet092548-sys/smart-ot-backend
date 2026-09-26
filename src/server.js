@@ -10,8 +10,11 @@ import userRoutes from "./routes/users.js"; // ✅ 1. นำเข้า Route �
 
 const PORT = process.env.PORT || 5000;
 
-// ✅ เปิดสิทธิ์ให้เข้าถึงโฟลเดอร์ uploads ผ่านเว็บได้
-app.use("/uploads", express.static("uploads"));
+// [ปิด /uploads] เดิมเปิดโฟลเดอร์ uploads ให้ใครก็เปิดดูผ่านเว็บได้โดยไม่ต้อง login
+//   (เช่น http://localhost:5000/uploads/signatures/sign_xxx.png = เห็นรูปลายเซ็นของคนอื่น)
+//   ตอนนี้ไม่มีหน้าเว็บไหนดึงรูปจาก /uploads และ PDF อ่านไฟล์ลายเซ็นจากดิสก์ตรง ๆ → ปิดได้ ไม่กระทบการใช้งาน
+//   ถ้าวันหน้าอยากโชว์รูปลายเซ็นในหน้าเว็บ ให้ทำ route ที่ต้อง login (auth) แล้วส่งไฟล์ของ "ตัวเอง" แทน
+// app.use("/uploads", express.static("uploads"));
 
 // ✅ เปิดใช้งาน API ต่างๆ
 app.use("/api/users", userRoutes); // ✅ 2. เชื่อมต่อ Route /api/users (แก้ Error 404)
