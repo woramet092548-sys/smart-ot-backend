@@ -17,6 +17,11 @@ const upload = multer({ dest: 'tmp/' });
 // [Phase 2.1.5] status ที่ HR ยกเลิก — skip ตอน import ซ้ำ
 const HR_CANCEL_STATUS = 'ยกเลิกโดย HR';
 
+// [กันเขียนทับ] สถานะที่ "ล็อกแล้ว" — พนักงานยืนยันไปแล้ว / อยู่ระหว่างอนุมัติ / อนุมัติแล้ว
+//   import ซ้ำจะไม่แตะรายการเหล่านี้ (เดิมเขียนทับชั่วโมง/ยอดเงินได้ แม้ ผอ. อนุมัติไปแล้ว)
+//   ถ้าข้อมูลผิดจริงและต้องแก้ → ให้ผู้อนุมัติ "ตีกลับ" จนกลับไปเป็น 'รอยืนยัน' ก่อน แล้วค่อย import ใหม่
+const LOCKED_STATUSES = ['รอหัวหน้า', 'รอการเงิน', 'รอผอ.', 'อนุมัติ'];
+
 // ─────────────────────────────────────────────────────────────
 // การตั้งค่า OT → [17:00] ย้ายไปอยู่ที่ src/config/ot-rules.js แล้ว
 //   (เวลาเลิกงานปกติตอนนี้ = 17:00 ตามที่อาจารย์ยืนยัน)
@@ -316,6 +321,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
     let skippedNoPermission = 0;
     let skippedHrCancelled = 0;
     let skippedSpecialEvent = 0; // [Phase 2.4]
+    let skippedLocked = 0;       // [กันเขียนทับ]
 
     try {
       await connection.beginTransaction();
@@ -327,15 +333,28 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
 
       // [Phase 2.1.5] set ของ record ที่ HR ยกเลิก
       // ⚠️ FIX: ใช้ DATE_FORMAT แทน toISOString กัน timezone shift
-      const [cancelledRows] = await connection.query(
-        `SELECT empId, DATE_FORMAT(date_work, '%Y-%m-%d') AS date_work, time_start 
-         FROM ot_records WHERE status = ?`,
-        [HR_CANCEL_STATUS]
+      // [กันเขียนทับ] FIX: เวลาใน DB เป็น '08:30:00' แต่ไฟล์ import เป็น '08:30' → เดิม key ไม่เคยตรงกัน
+      //   ใช้ TIME_FORMAT(...,'%H:%i') ให้เป็นรูปแบบเดียวกัน
+      // [กันเขียนทับ] ดึงรายการที่ล็อกแล้วมาด้วย (key = พนักงาน|วันที่ → สถานะ)
+      const [protectedRows] = await connection.query(
+        `SELECT empId, DATE_FORMAT(date_work, '%Y-%m-%d') AS date_work,
+                TIME_FORMAT(time_start, '%H:%i') AS time_start, status
+         FROM ot_records WHERE status IN (?)`,
+        [[HR_CANCEL_STATUS, ...LOCKED_STATUSES]]
       );
       const cancelledSet = new Set();
-      for (const r of cancelledRows) {
-        cancelledSet.add(`${r.empId}|${r.date_work}|${r.time_start}`);
+      const lockedMap = new Map();
+      for (const r of protectedRows) {
+        if (r.status === HR_CANCEL_STATUS) {
+          cancelledSet.add(`${r.empId}|${r.date_work}|${r.time_start}`);
+        } else {
+          lockedMap.set(`${r.empId}|${r.date_work}`, r.status);
+        }
       }
+
+      // [กันเขียนทับ] ชิ้น SQL สำหรับ ON DUPLICATE KEY — ค่าคงที่ในโค้ด escape แล้ว (ไม่ได้มาจากผู้ใช้)
+      const PROTECTED_SQL = [HR_CANCEL_STATUS, ...LOCKED_STATUSES]
+        .map((s) => connection.escape(s)).join(', ');
 
       // [Phase 2.4] map ของกิจกรรมพิเศษ: key = empId|date → event_name
       // ⚠️ FIX: ใช้ DATE_FORMAT แทน toISOString กัน timezone shift
@@ -401,6 +420,18 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
           continue;
         }
 
+        // [กันเขียนทับ] วันนี้ของพนักงานคนนี้ยืนยัน/อนุมัติไปแล้ว → ไม่แตะ
+        const lockedStatus = lockedMap.get(`${empId}|${dateWork}`);
+        if (lockedStatus) {
+          skippedLocked++;
+          skippedRows.push({
+            row: i + 2,
+            empId,
+            reason: `รายการวันที่ ${dateWork} อยู่ในสถานะ "${lockedStatus}" แล้ว — ไม่เขียนทับ (ถ้าต้องแก้ ให้ตีกลับก่อน)`,
+          });
+          continue;
+        }
+
         const otResult = calculateOT(dateWork, timeStart, timeEnd);
         if (!otResult) {
           skippedRows.push({ row: i + 2, empId, reason: 'คำนวณ OT ไม่สำเร็จ' });
@@ -421,19 +452,18 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
             (user_id, empId, fullname, date_work, time_start, time_end, type, hours, rate, total, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'รออนุมัติ')
            ON DUPLICATE KEY UPDATE
-            user_id = CASE WHEN status = ? THEN user_id ELSE VALUES(user_id) END,
-            fullname = CASE WHEN status = ? THEN fullname ELSE VALUES(fullname) END,
-            time_end = CASE WHEN status = ? THEN time_end ELSE VALUES(time_end) END,
-            type = CASE WHEN status = ? THEN type ELSE VALUES(type) END,
-            hours = CASE WHEN status = ? THEN hours ELSE VALUES(hours) END,
-            rate = CASE WHEN status = ? THEN rate ELSE VALUES(rate) END,
-            total = CASE WHEN status = ? THEN total ELSE VALUES(total) END`,
+            user_id = CASE WHEN status IN (${PROTECTED_SQL}) THEN user_id ELSE VALUES(user_id) END,
+            fullname = CASE WHEN status IN (${PROTECTED_SQL}) THEN fullname ELSE VALUES(fullname) END,
+            time_end = CASE WHEN status IN (${PROTECTED_SQL}) THEN time_end ELSE VALUES(time_end) END,
+            type = CASE WHEN status IN (${PROTECTED_SQL}) THEN type ELSE VALUES(type) END,
+            hours = CASE WHEN status IN (${PROTECTED_SQL}) THEN hours ELSE VALUES(hours) END,
+            rate = CASE WHEN status IN (${PROTECTED_SQL}) THEN rate ELSE VALUES(rate) END,
+            total = CASE WHEN status IN (${PROTECTED_SQL}) THEN total ELSE VALUES(total) END`,
+          // [กันเขียนทับ] ชั้นที่ 2 (กันพลาด): ถึงหลุดการเช็กข้างบนมาได้ SQL ก็ไม่เขียนทับรายการที่ล็อก/ยกเลิก
           [
             userId, empId, finalFullname, dateWork,
             timeStart, timeEnd, otResult.type,
             otResult.hours, otResult.rate, otResult.total,
-            HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS,
-            HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS,
           ]
         );
 
@@ -460,9 +490,10 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
       const permMsg = skippedNoPermission > 0 ? `, ข้าม ${skippedNoPermission} รายการ (สิทธิ์ทำ OT ปิด)` : '';
       const hrMsg = skippedHrCancelled > 0 ? `, ข้าม ${skippedHrCancelled} รายการ (HR เคยยกเลิก)` : '';
       const evtMsg = skippedSpecialEvent > 0 ? `, ข้าม ${skippedSpecialEvent} รายการ (ติดกิจกรรมพิเศษ)` : '';
+      const lockMsg = skippedLocked > 0 ? `, ข้าม ${skippedLocked} รายการ (ยืนยัน/อนุมัติไปแล้ว)` : '';
 
       res.json({
-        message: baseMsg + permMsg + hrMsg + evtMsg,
+        message: baseMsg + permMsg + hrMsg + evtMsg + lockMsg,
         data: uploadedData,
         summary: {
           total: rawData.length,
@@ -472,6 +503,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
           skipped_no_permission: skippedNoPermission,
           skipped_hr_cancelled: skippedHrCancelled,
           skipped_special_event: skippedSpecialEvent, // [Phase 2.4]
+          skipped_locked: skippedLocked,              // [กันเขียนทับ]
         },
         skipped: skippedRows,
       });
