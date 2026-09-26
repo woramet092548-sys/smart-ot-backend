@@ -5,6 +5,8 @@
 import { query } from "../config/db.js";
 // [ฟอร์มราชการ] สร้าง PDF ใบภาระงานตามฟอร์มจริง
 import { buildDutyForm } from "../services/duty-form.service.js";
+// [คำนำหน้า] รวมคำนำหน้า + ชื่อ สำหรับพิมพ์ลง PDF (นางสาว → น.ส.)
+import { withPrefix } from "../utils/person-name.js";
 
 // [Phase D] ค่าคงที่ตามฟอร์มจริง
 // [ฟอร์มราชการ] ฟอร์มจริงจากอาจารย์มี 20 แถว (เดิมตั้งไว้ 18)
@@ -163,7 +165,7 @@ export const generateDutyForm = async (req, res) => {
     const empId = canSelectEmployee && req.query.empId ? req.query.empId : req.user.empId;
 
     const rows = await query(
-      `SELECT d.items, d.status, COALESCE(u.fullname, d.empId) AS fullname
+      `SELECT d.items, d.status, COALESCE(u.fullname, d.empId) AS fullname, u.prefix
        FROM duty_reports d
        LEFT JOIN users u ON u.empId = d.empId
        WHERE d.empId = ? AND d.month = ? AND d.year = ?
@@ -181,7 +183,7 @@ export const generateDutyForm = async (req, res) => {
     }
 
     const pdfBytes = await buildDutyForm({
-      fullname: row.fullname,
+      fullname: withPrefix(row.prefix, row.fullname),   // [คำนำหน้า]
       month,
       year,
       items,

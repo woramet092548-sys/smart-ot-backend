@@ -6,6 +6,8 @@ import { buildPaymentForm } from "../services/payment-form.service.js";
 import { buildSummaryReport } from "../services/report-summary.service.js";
 import ExcelJS from "exceljs";
 import { query } from "../config/db.js";
+// [คำนำหน้า] รวมคำนำหน้า + ชื่อ สำหรับพิมพ์ลง PDF (นางสาว → น.ส.)
+import { withPrefix } from "../utils/person-name.js";
 import fs from "fs";
 import path from "path";
 
@@ -168,10 +170,10 @@ export const generateDatetimeForm = async (req, res) => {
 
     // ดึงข้อมูลพนักงาน (ชื่อ + ไฟล์ลายเซ็น)
     const userRows = await query(
-      "SELECT empId, fullname, signature_path FROM users WHERE empId = ? LIMIT 1",
+      "SELECT empId, prefix, fullname, signature_path FROM users WHERE empId = ? LIMIT 1",   // [คำนำหน้า] + prefix
       [empId]
     );
-    const fullname = userRows.length ? userRows[0].fullname : empId;
+    const fullname = userRows.length ? withPrefix(userRows[0].prefix, userRows[0].fullname) : empId;   // [คำนำหน้า]
 
     // ดึงเฉพาะรายการที่ ผอ. อนุมัติแล้ว
     const records = await query(
@@ -223,7 +225,7 @@ export const generatePaymentForm = async (req, res) => {
     const isAll = empId === 'ALL';
 
     const rows = await query(
-      `SELECT r.empId, COALESCE(u.fullname, r.fullname, r.empId) AS fullname,
+      `SELECT r.empId, COALESCE(u.fullname, r.fullname, r.empId) AS fullname, u.prefix,
               r.date_work, r.time_start, r.time_end, r.type, r.hours, r.rate, r.total
        FROM ot_records r
        LEFT JOIN users u ON r.empId = u.empId
@@ -242,7 +244,8 @@ export const generatePaymentForm = async (req, res) => {
     // จัดกลุ่มรายคน (เรียงตามรหัสพนักงาน)
     const byEmp = new Map();
     for (const r of rows) {
-      if (!byEmp.has(r.empId)) byEmp.set(r.empId, { empId: r.empId, fullname: r.fullname, records: [] });
+      // [คำนำหน้า] ชื่อบนใบขวาง = คำนำหน้า + ชื่อ-สกุล
+      if (!byEmp.has(r.empId)) byEmp.set(r.empId, { empId: r.empId, fullname: withPrefix(r.prefix, r.fullname), records: [] });
       byEmp.get(r.empId).records.push(r);
     }
 

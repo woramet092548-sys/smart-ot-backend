@@ -7,6 +7,9 @@
 //   2) login ผิด "รวมทุกบัญชี" จากเครื่องเดียวกัน เกิน 30 ครั้งใน 15 นาที → ล็อกเครื่องนั้น 15 นาที (กันไล่เดาหลายบัญชี)
 //      - login สำเร็จ "ไม่นับ" (นับเฉพาะครั้งที่ผิด) → คนที่ใส่รหัสถูกไม่มีวันโดนล็อก
 //   3) ขอลืมรหัสผ่าน เกิน 5 ครั้งใน 1 ชม. ต่อเครื่อง → ต้องรอ (กันส่งอีเมลรัว ๆ)
+//   4) สมัครสมาชิก เกิน 10 ครั้งใน 1 ชม. ต่อเครื่อง (นับทุกครั้ง ทั้งสำเร็จและไม่สำเร็จ) → ต้องรอ
+//      กันสร้างบัญชีปลอมรัว ๆ + กันไล่ลองว่ารหัสพนักงาน/อีเมลไหนมีในระบบแล้ว
+//      ⚠️ ถ้าวันเปิดระบบจริงจะให้ HR นั่งสมัครให้ทุกคนจากเครื่องเดียว ให้เพิ่ม REGISTER_MAX_PER_IP ชั่วคราว
 //
 // ⚠️ ข้อควรรู้
 //   - ตัวนับเก็บในหน่วยความจำของ server → restart backend (หรือ nodemon รีสตาร์ทตอนแก้โค้ด) = ตัวนับหายหมด
@@ -22,6 +25,8 @@ export const RATE_LIMIT = {
   LOGIN_MAX_PER_IP: 30,        // ผิดได้กี่ครั้งรวมทุกบัญชี (ต่อเครื่อง)
   FORGOT_WINDOW_MIN: 60,       // ช่วงเวลานับของ "ลืมรหัสผ่าน" (นาที)
   FORGOT_MAX_PER_IP: 5,        // ขอลืมรหัสผ่านได้กี่ครั้งต่อเครื่อง
+  REGISTER_WINDOW_MIN: 60,     // ช่วงเวลานับของ "สมัครสมาชิก" (นาที)
+  REGISTER_MAX_PER_IP: 10,     // สมัครได้กี่ครั้งต่อเครื่อง
 };
 
 // ดึงชื่อที่ใช้ login ให้ตรงกับ auth.controller.js (empId / email / username) → ตัดช่องว่าง + ตัวเล็ก
@@ -80,5 +85,16 @@ export const forgotPasswordLimiter = rateLimit({
   legacyHeaders: false,
   handler: lockedHandler("ลืมรหัสผ่าน", (req) =>
     `ขอรีเซ็ตรหัสผ่านบ่อยเกินไป กรุณารอประมาณ ${minutesLeft(req, RATE_LIMIT.FORGOT_WINDOW_MIN)} นาทีแล้วลองใหม่`
+  ),
+});
+
+// 4) สมัครสมาชิก (นับทุกครั้ง ไม่ว่าสำเร็จหรือไม่)
+export const registerLimiter = rateLimit({
+  windowMs: RATE_LIMIT.REGISTER_WINDOW_MIN * 60 * 1000,
+  limit: RATE_LIMIT.REGISTER_MAX_PER_IP,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  handler: lockedHandler("สมัครสมาชิก", (req) =>
+    `สมัครสมาชิกจากเครื่องนี้บ่อยเกินไป กรุณารอประมาณ ${minutesLeft(req, RATE_LIMIT.REGISTER_WINDOW_MIN)} นาทีแล้วลองใหม่`
   ),
 });
