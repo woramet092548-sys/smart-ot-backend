@@ -4,6 +4,14 @@ import { query } from "../config/db.js";
 import crypto from "crypto";
 import nodemailer from "nodemailer";
 
+// [login-msg] ข้อความเดียวเมื่อ login ไม่ผ่าน — ไม่บอกคนนอกว่า "บัญชีนี้มีอยู่จริง" หรือไม่
+//   (เดิมแยก "ไม่พบชื่อผู้ใช้" กับ "รหัสผ่านไม่ถูกต้อง" → คนนอกลองพิมพ์รหัสพนักงานแล้วรู้ได้ว่าใครมีบัญชี)
+//   ส่วน log ใน Terminal ยังแยกให้ดูเหมือนเดิม (เห็นเฉพาะคนดูแลเครื่อง)
+const LOGIN_FAIL_MESSAGE = "รหัสพนักงาน/อีเมล หรือรหัสผ่านไม่ถูกต้อง";
+// [login-msg] hash หลอก ใช้เทียบตอน "ไม่พบผู้ใช้" ให้ใช้เวลาตอบพอ ๆ กับตอนเจอผู้ใช้
+//   (กันการจับเวลาตอบกลับเพื่อเดาว่าบัญชีมีจริงไหม)
+const DUMMY_HASH = bcrypt.hashSync("smart-ot-dummy-password", 10);
+
 // ✅ สมัครสมาชิก
 export const register = async (req, res) => {
   try {
@@ -30,11 +38,12 @@ export const register = async (req, res) => {
 export const login = async (req, res) => {
   try {
     console.log("-----------------------------------------");
-    console.log("📥 ข้อมูลจากหน้าบ้าน:", req.body);
+    // [rate-limit] เลิก log req.body ทั้งก้อน — เดิมพิมพ์ "รหัสผ่านจริง" ออก Terminal ด้วย
 
     const rawLoginId = req.body.empId || req.body.email || req.body.username;
     const loginId = rawLoginId ? rawLoginId.trim() : null;
     const password = req.body.password;
+    console.log("📥 ขอเข้าสู่ระบบ:", loginId);   // [rate-limit] log แค่ชื่อบัญชี ไม่ log รหัสผ่าน
 
     if (!loginId || !password) {
       return res.status(400).json({ message: "กรุณากรอกข้อมูลให้ครบถ้วน" });
@@ -59,13 +68,14 @@ export const login = async (req, res) => {
 
     if (!user) {
       console.log("❌ ไม่พบผู้ใช้ในระบบด้วยค่า:", loginId);
-      return res.status(400).json({ message: "ไม่พบชื่อผู้ใช้งานนี้ในระบบ" });
+      await bcrypt.compare(password, DUMMY_HASH);   // [login-msg] ถ่วงเวลาให้เท่ากับกรณีมีผู้ใช้
+      return res.status(400).json({ message: LOGIN_FAIL_MESSAGE });
     }
 
     const match = await bcrypt.compare(password, user.password);
     if (!match) {
       console.log("❌ รหัสผ่านไม่ถูกต้องสำหรับ:", loginId);
-      return res.status(400).json({ message: "รหัสผ่านไม่ถูกต้อง" });
+      return res.status(400).json({ message: LOGIN_FAIL_MESSAGE });   // [login-msg]
     }
 
     console.log("✅ Login สำเร็จ!");
