@@ -452,10 +452,11 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
           ? userRows[0].fullname
           : fullname;
 
+        // [สถานะ] รายการใหม่เริ่มที่ 'รอยืนยัน' (รอพนักงานกดยืนยันทั้งเดือน) — เดิมใช้ชื่อเก่า 'รออนุมัติ' ซึ่งชวนเข้าใจผิด
         const [result] = await connection.query(
           `INSERT INTO ot_records 
             (user_id, empId, fullname, date_work, time_start, time_end, type, hours, rate, total, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'รออนุมัติ')
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'รอยืนยัน')
            ON DUPLICATE KEY UPDATE
             user_id = CASE WHEN status IN (${PROTECTED_SQL}) THEN user_id ELSE VALUES(user_id) END,
             fullname = CASE WHEN status IN (${PROTECTED_SQL}) THEN fullname ELSE VALUES(fullname) END,

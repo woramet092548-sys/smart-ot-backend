@@ -399,7 +399,7 @@ export const cancelByHr = async (req, res) => {
 };
 
 // 11. [Phase 2.1.5] HR กดคืนค่ารายการที่เคยยกเลิก
-//     - เปลี่ยน status กลับเป็น 'รออนุมัติ'
+//     - เปลี่ยน status กลับเป็น 'รอยืนยัน' (ให้พนักงานยืนยันใหม่)
 //     - clear approver_id, approved_at
 export const restoreRecord = async (req, res) => {
   try {

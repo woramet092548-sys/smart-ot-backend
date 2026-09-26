@@ -13,7 +13,7 @@ import {
 
 const router = express.Router();
 
-// GET /api/ot-records?month=5&year=2026&empId=WER001&status=รออนุมัติ
+// GET /api/ot-records?month=5&year=2026&empId=WER001&status=รอยืนยัน
 router.get("/", auth, allowRoles("hr", "admin"), listAllRecords);
 
 // PATCH /api/ot-records/:id/cancel-by-hr
