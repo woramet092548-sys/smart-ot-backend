@@ -1,5 +1,6 @@
 // ไฟล์: src/controllers/user.controller.js
 import { query } from "../config/db.js";
+import fs from "fs";   // [ลายเซ็น] ใช้ลบไฟล์ที่อัปขึ้นมาแล้วแต่ถูกปฏิเสธ
 
 // ดึงรายชื่อ User ทั้งหมด (เฉพาะ Admin)
 export const listUsers = async (req, res) => {
@@ -71,17 +72,21 @@ export const updateUserRole = async (req, res) => {
 };
 
 // อัปโหลดลายเซ็น (พนักงาน)
+// [ลายเซ็น] อัปได้เฉพาะ "ของตัวเอง" — ใช้ id จาก token (req.user.id) ที่ผ่าน middleware auth แล้วเท่านั้น
+//   เดิมใช้ req.body.userId ที่หน้าเว็บส่งมา → คนที่ login แล้วแก้ค่า userId เอง อัปลายเซ็นให้บัญชีคนอื่นได้
+//   (ลายเซ็นถูกวางลงใบลงเวลาราชการอัตโนมัติ จึงอันตราย)
+//   หน้าเว็บยังส่ง userId มาเหมือนเดิมได้ ไม่พัง แต่ backend ไม่ใช้ค่านั้นแล้ว
+//   + ถ้าถูกปฏิเสธ (ล็อกแล้ว / ไม่พบผู้ใช้ / error) → ลบไฟล์ที่ multer เพิ่งบันทึกทิ้ง ไม่ให้ค้างในโฟลเดอร์
+const removeUploadedFile = (file) => {
+  if (file?.path) fs.unlink(file.path, () => {});   // ลบไม่สำเร็จก็ไม่เป็นไร (ไม่ให้กระทบคำตอบ)
+};
+
 export const uploadSignature = async (req, res) => {
-  console.log("--- Debug Upload Signature ---");
-  console.log("1. ข้อมูลจากหน้าบ้าน (req.body):", req.body);
-  console.log("2. ข้อมูลไฟล์ (req.file):", req.file ? "มีไฟล์แนบมา" : "ไม่มีไฟล์แนบมา");
+  const userId = req.user?.id;   // [ลายเซ็น] มาจาก token เท่านั้น
 
-  let userId = req.body.userId;
-  console.log("3. สรุปค่า userId ที่ได้คือ:", userId);
-  console.log("----------------------------------");
-
-  if (!userId || userId === "undefined" || userId === "null") {
-    return res.status(400).json({ message: "ไม่พบข้อมูลยืนยันตัวตน กรุณาตรวจสอบการเข้าสู่ระบบอีกครั้ง" });
+  if (!userId) {
+    removeUploadedFile(req.file);
+    return res.status(401).json({ message: "ไม่พบข้อมูลยืนยันตัวตน กรุณาตรวจสอบการเข้าสู่ระบบอีกครั้ง" });
   }
 
   if (!req.file) {
@@ -89,27 +94,31 @@ export const uploadSignature = async (req, res) => {
   }
 
   try {
-    const users = await query("SELECT is_signature_locked FROM users WHERE id = ? OR empId = ?", [userId, userId]);
+    const users = await query("SELECT is_signature_locked FROM users WHERE id = ?", [userId]);
     const userData = Array.isArray(users) && Array.isArray(users[0]) ? users[0] : users;
 
     if (userData.length === 0) {
-      return res.status(404).json({ message: `ไม่พบผู้ใช้งานในระบบ (พยายามค้นหาด้วย ID: ${userId})` });
+      removeUploadedFile(req.file);
+      return res.status(404).json({ message: "ไม่พบผู้ใช้งานในระบบ กรุณาออกจากระบบแล้วเข้าใหม่" });
     }
 
-    if (userData[0].is_signature_locked === 1) {
+    if (Number(userData[0].is_signature_locked) === 1) {
+      removeUploadedFile(req.file);
       return res.status(403).json({ message: "คุณอัปโหลดลายเซ็นไปแล้ว หากต้องการเปลี่ยนกรุณาติดต่อ Admin" });
     }
 
     const filePath = `/uploads/signatures/${req.file.filename}`;
 
     await query(
-      "UPDATE users SET signature_path = ?, is_signature_locked = 1 WHERE id = ? OR empId = ?",
-      [filePath, userId, userId]
+      "UPDATE users SET signature_path = ?, is_signature_locked = 1 WHERE id = ?",
+      [filePath, userId]
     );
 
+    console.log(`✍️ อัปโหลดลายเซ็น: ${req.user.empId || ""} (id ${userId}) → ${filePath}`);
     res.json({ message: "อัปโหลดลายเซ็นสำเร็จ", signature_path: filePath });
   } catch (err) {
     console.error("Error in uploadSignature:", err);
+    removeUploadedFile(req.file);
     res.status(500).json({ message: err.message || "เกิดข้อผิดพลาดในระบบฐานข้อมูล" });
   }
 };
