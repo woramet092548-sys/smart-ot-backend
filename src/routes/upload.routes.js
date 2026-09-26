@@ -1,7 +1,12 @@
 // ไฟล์: src/routes/upload.routes.js
 import express from 'express';
 import multer from 'multer';
-import xlsx from 'xlsx';
+// [npm audit] โหลด xlsx (SheetJS) แบบ CommonJS ผ่าน createRequire
+//   - SheetJS แนะนำให้ Node ใช้แบบ CommonJS (มี fs + ชุดภาษาในตัว readFile ใช้ได้เลย)
+//   - ใช้ได้ทั้งตัวเก่าจาก npm (0.18.5) และตัวใหม่จาก CDN ของ SheetJS (0.20.x ที่แก้ช่องโหว่แล้ว)
+//     ถ้าใช้ `import xlsx from 'xlsx'` แบบเดิมกับ 0.20.x → server จะเปิดไม่ขึ้น (ไม่มี default export + readFile ต้อง set_fs)
+import { createRequire } from 'module';
+const xlsx = createRequire(import.meta.url)('xlsx');
 import fs from 'fs';
 import { pool } from '../config/db.js';
 import { auth } from '../middleware/auth.js';
