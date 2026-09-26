@@ -154,7 +154,9 @@ export const forgotPassword = async (req, res) => {
       },
     });
 
-    const resetUrl = `http://localhost:3000/reset-password/${resetToken}`;
+    // [deploy] ใช้ที่อยู่หน้าเว็บจาก CLIENT_ORIGIN ใน .env (เดิมเขียน localhost:3000 ซึ่งไม่ใช่พอร์ตหน้าเว็บจริง)
+    //   ⚠️ หน้าเว็บยังไม่มีหน้า /reset-password — ระบบลืมรหัสผ่านยังใช้ไม่ได้จนกว่าจะทำหน้านี้ (ดู Handoff 13.2)
+    const resetUrl = `${process.env.CLIENT_ORIGIN || "http://localhost:5173"}/reset-password/${resetToken}`;
 
     const mailOptions = {
       from: process.env.EMAIL_USER,
