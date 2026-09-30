@@ -13,6 +13,12 @@ import {
   // [Phase 2.1] 2 ฟังก์ชันใหม่
   listForPermissions,
   updateCanDoOt,
+  // [โปรไฟล์]
+  getMyProfile,
+  getMySignatureImage,
+  getMyPhoto,
+  uploadMyPhoto,
+  deleteMyPhoto,
 } from "../controllers/user.controller.js";
 
 const router = express.Router();
@@ -42,7 +48,35 @@ const upload = multer({
   }
 });
 
+// [โปรไฟล์] อัปรูปโปรไฟล์ — .png / .jpg ไม่เกิน 2 MB, ตั้งชื่อไฟล์เอง (ไม่ใช้ชื่อจากเครื่องผู้ใช้)
+const photoUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => {
+      const dir = "./uploads/photos";
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      cb(null, dir);
+    },
+    filename: (req, file, cb) => cb(null, `photo_${req.user.id}_${Date.now()}${file.mimetype === "image/png" ? ".png" : ".jpg"}`),
+  }),
+  limits: { fileSize: 2 * 1024 * 1024 },
+  fileFilter: (req, file, cb) =>
+    ["image/png", "image/jpeg"].includes(file.mimetype) ? cb(null, true) : cb(new Error("รองรับเฉพาะรูป .png หรือ .jpg")),
+});
+// ครอบ multer ให้ตอบ error เป็นข้อความภาษาไทยแบบ JSON (ไฟล์ใหญ่ / ผิดชนิด) แทนหน้า error ของ Express
+const handlePhotoUpload = (req, res, next) =>
+  photoUpload.single("photo")(req, res, (err) => {
+    if (!err) return next();
+    res.status(400).json({ message: err.code === "LIMIT_FILE_SIZE" ? "ไฟล์ใหญ่เกิน 2 MB" : err.message });
+  });
+
 // --- Routes ---
+
+// [โปรไฟล์] ของตัวเองเท่านั้น (id จาก token) — ทุก role ใช้ได้
+router.get("/me", auth, getMyProfile);
+router.get("/me/signature", auth, getMySignatureImage);
+router.get("/me/photo", auth, getMyPhoto);
+router.post("/me/photo", auth, handlePhotoUpload, uploadMyPhoto);
+router.delete("/me/photo", auth, deleteMyPhoto);
 
 // [Phase 2.1] ⚠️ ต้องประกาศ /permissions ก่อน /:id/role
 // ไม่งั้น Express จะตีความ "permissions" ว่าเป็น :id แล้วยิงไปที่ updateUserRole
