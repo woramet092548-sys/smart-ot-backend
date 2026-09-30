@@ -2,6 +2,7 @@
 import { query } from "../config/db.js";
 import fs from "fs";   // [ลายเซ็น] ใช้ลบไฟล์ที่อัปขึ้นมาแล้วแต่ถูกปฏิเสธ
 import path from "path";   // [โปรไฟล์]
+import { PHOTO_DIR, photoFromSso } from "../services/profile-photo.service.js";   // [รูปจาก SSO]
 
 // ดึงรายชื่อ User ทั้งหมด (เฉพาะ Admin)
 export const listUsers = async (req, res) => {
@@ -139,10 +140,11 @@ export const resetSignatureLock = async (req, res) => {
 // [โปรไฟล์] หน้าโปรไฟล์พนักงาน — ดูได้/แก้ได้เฉพาะ "ของตัวเอง" (ใช้ id จาก token เสมอ)
 //   - ข้อมูลชื่อ/อีเมล/รหัสพนักงาน แก้จากหน้านี้ไม่ได้ (มาจากฝ่ายบุคคล / อนาคตมาจาก SSO ของมหาวิทยาลัย)
 //   - รูปโปรไฟล์: อัป/ลบได้เอง (.png/.jpg ไม่เกิน 2 MB) เก็บที่ uploads/photos/ (ไม่เปิดให้ดูผ่านเว็บโดยตรง)
+//     [รูปจาก SSO] ถ้า .env ตั้ง PROFILE_PHOTO_SOURCE=sso → รูปมาจาก SSO ของมหาวิทยาลัย ปิดการอัป/ลบเอง
+//     (ตัวช่วยบันทึกรูปจาก SSO อยู่ที่ services/profile-photo.service.js)
 //   - รูปลายเซ็น + รูปโปรไฟล์ ส่งผ่าน API ที่ต้อง login (เพราะปิด /uploads แล้ว)
 //   ⚠️ ต้องรัน migrations/2569-09-30_add_users_photo.sql ก่อน ถึงจะอัปรูปโปรไฟล์ได้ (ส่วนอื่นใช้ได้เลย)
 // ════════════════════════════════════════════
-const PHOTO_DIR = path.join(process.cwd(), "uploads", "photos");
 const SIGN_DIR = path.join(process.cwd(), "uploads", "signatures");
 // path ใน DB → ไฟล์จริง (ใช้แค่ชื่อไฟล์ กันการอ้างไฟล์นอกโฟลเดอร์)
 const fileIn = (dir, storedPath) => (storedPath ? path.join(dir, path.basename(storedPath)) : null);
@@ -170,6 +172,7 @@ export const getMyProfile = async (req, res) => {
       is_signature_locked: Number(u.is_signature_locked) === 1,
       has_photo: Boolean(u.photo_path),
       photo_supported: Object.prototype.hasOwnProperty.call(u, "photo_path"),   // false = ยังไม่ได้รัน SQL
+      photo_source: photoFromSso() ? "sso" : "upload",   // [รูปจาก SSO] "sso" = หน้าเว็บซ่อนปุ่มอัป/ลบรูป
     });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -190,6 +193,12 @@ const sendMyFile = (dir, column, notFoundMsg) => async (req, res) => {
 };
 export const getMySignatureImage = sendMyFile(SIGN_DIR, "signature_path", "ยังไม่มีลายเซ็น");   // GET /api/users/me/signature
 export const getMyPhoto = sendMyFile(PHOTO_DIR, "photo_path", "ยังไม่มีรูปโปรไฟล์");         // GET /api/users/me/photo
+
+// [รูปจาก SSO] ด่านกั้นก่อนอัป/ลบรูปเอง — โหมด SSO ตอบ 403 ทันที (ยังไม่รับไฟล์ ไม่มีไฟล์ค้าง)
+export const allowSelfPhotoEdit = (req, res, next) => {
+  if (!photoFromSso()) return next();
+  res.status(403).json({ message: "รูปโปรไฟล์ดึงมาจากระบบ SSO ของมหาวิทยาลัย เปลี่ยนหรือลบจากหน้านี้ไม่ได้" });
+};
 
 // POST /api/users/me/photo — อัป/เปลี่ยนรูปโปรไฟล์ (field "photo") → ลบรูปเก่าทิ้ง
 export const uploadMyPhoto = async (req, res) => {

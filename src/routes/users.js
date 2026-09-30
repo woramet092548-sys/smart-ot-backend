@@ -19,6 +19,7 @@ import {
   getMyPhoto,
   uploadMyPhoto,
   deleteMyPhoto,
+  allowSelfPhotoEdit,   // [รูปจาก SSO]
 } from "../controllers/user.controller.js";
 
 const router = express.Router();
@@ -75,8 +76,9 @@ const handlePhotoUpload = (req, res, next) =>
 router.get("/me", auth, getMyProfile);
 router.get("/me/signature", auth, getMySignatureImage);
 router.get("/me/photo", auth, getMyPhoto);
-router.post("/me/photo", auth, handlePhotoUpload, uploadMyPhoto);
-router.delete("/me/photo", auth, deleteMyPhoto);
+// [รูปจาก SSO] allowSelfPhotoEdit: ถ้า .env ตั้ง PROFILE_PHOTO_SOURCE=sso → อัป/ลบเองไม่ได้ (403)
+router.post("/me/photo", auth, allowSelfPhotoEdit, handlePhotoUpload, uploadMyPhoto);
+router.delete("/me/photo", auth, allowSelfPhotoEdit, deleteMyPhoto);
 
 // [Phase 2.1] ⚠️ ต้องประกาศ /permissions ก่อน /:id/role
 // ไม่งั้น Express จะตีความ "permissions" ว่าเป็น :id แล้วยิงไปที่ updateUserRole
