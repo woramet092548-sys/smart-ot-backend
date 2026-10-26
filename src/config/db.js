@@ -18,6 +18,12 @@ export const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
+  // [deploy] Aiven MySQL บังคับ SSL → ตั้ง DB_SSL=true (ถ้ามีใบ CA ใส่ใน DB_CA ทั้งก้อน)
+  ssl: process.env.DB_SSL === "true"
+    ? (process.env.DB_CA
+        ? { ca: process.env.DB_CA.replace(/\\n/g, "\n") }
+        : { rejectUnauthorized: false })
+    : undefined,
 });
 
 // ✅ ทดสอบการเชื่อมต่อทันทีที่รันเซิร์ฟเวอร์ (ถ้าต่อไม่ติดจะได้รู้ทันที)
