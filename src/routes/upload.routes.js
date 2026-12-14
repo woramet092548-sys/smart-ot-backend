@@ -327,14 +327,28 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
     let skippedHrCancelled = 0;
     let skippedSpecialEvent = 0; // [Phase 2.4]
     let skippedLocked = 0;       // [กันเขียนทับ]
+    let unchangedCount = 0;      // [ผลนำเข้า] import ซ้ำแล้วข้อมูลเหมือนเดิม (เดิมนับปนเป็น "เพิ่มใหม่")
+    let skippedNoScan = 0;       // [ผลนำเข้า] ไม่มีเวลาเข้า-ออกเลย (ไม่ได้มาทำงาน/วันหยุด) — ไม่ใช่ข้อผิดพลาด
+    let skippedIncomplete = 0;   // [ผลนำเข้า] สแกนไม่ครบ (มีเวลาเข้าหรือออกอย่างเดียว) — HR ควรตรวจ
+
+    // [ผลนำเข้า] ทุกแถวที่ข้ามจะมี kind บอกประเภท ให้หน้าเว็บจัดกลุ่ม/แยกสีได้
+    //   no_scan = ไม่มีเวลาสแกน | incomplete = สแกนไม่ครบ | error = ข้อมูลผิดรูปแบบ
+    //   no_permission / special_event / hr_cancelled / locked = ข้ามตามกฎของระบบ
+    const skip = (row, kind, reason, extra = {}) => skippedRows.push({ row, kind, reason, ...extra });
 
     try {
       await connection.beginTransaction();
 
       // [Phase 2.1] map สิทธิ์ทำ OT
-      const [permRows] = await connection.query("SELECT empId, can_do_ot FROM users");
+      // [ผลนำเข้า] ดึง id + ชื่อมาด้วยทีเดียว (เดิม SELECT users ทีละแถว → ช้ามาก
+      //   เพราะเซิร์ฟเวอร์ Render อยู่สหรัฐฯ แต่ฐานข้อมูล Aiven อยู่อินเดีย ทุกคำสั่งต้องวิ่งข้ามโลก)
+      const [permRows] = await connection.query("SELECT id, empId, fullname, can_do_ot FROM users");
       const permissionMap = new Map();
       for (const u of permRows) permissionMap.set(u.empId, u.can_do_ot);
+      const userByEmpId = new Map();   // รหัสตัวเล็ก ไม่มีช่องว่าง → { id, fullname }
+      for (const u of permRows) {
+        if (u.empId) userByEmpId.set(String(u.empId).trim().toLowerCase(), u);
+      }
 
       // [ยังไม่มีบัญชี] รหัสที่มีบัญชีแล้ว (ตัวเล็ก/ไม่มีช่องว่าง เทียบแบบเดียวกับตอน login)
       //   รหัสในไฟล์ที่ไม่อยู่ในนี้ = ยังไม่มีบัญชีในระบบ (บัญชีมาจาก SSO ของมหาวิทยาลัย ระบบนี้ไม่สร้างเอง)
@@ -380,6 +394,30 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         eventMap.set(`${e.empId}|${e.event_date}`, e.event_name);
       }
 
+      // [ผลนำเข้า] รายการเดิมในระบบของพนักงานที่อยู่ในไฟล์ (ดึงทีเดียว)
+      //   ใช้แยก "เพิ่มใหม่ / อัปเดต / ไม่เปลี่ยน" ให้ถูก — เดิมนับจาก affectedRows ซึ่ง mysql2
+      //   ตอบ 1 ทั้งตอนเพิ่มใหม่และตอนข้อมูลซ้ำเดิม → import ไฟล์เดิมซ้ำ ขึ้นว่า "เพิ่มใหม่" ทั้งหมด
+      const recordKey = (emp, date, start) => `${String(emp).trim().toLowerCase()}|${date}|${start}`;
+      const fileEmpIds = [...new Set(
+        rawData
+          .map((r) => {
+            const k = Object.keys(r).find((h) => h.trim() === 'รหัสพนักงาน');
+            return k ? String(r[k]).trim() : '';
+          })
+          .filter(Boolean)
+      )];
+      const existingMap = new Map();
+      if (fileEmpIds.length > 0) {
+        const [existRows] = await connection.query(
+          `SELECT empId, DATE_FORMAT(date_work, '%Y-%m-%d') AS date_work,
+                  TIME_FORMAT(time_start, '%H:%i') AS time_start, TIME_FORMAT(time_end, '%H:%i') AS time_end,
+                  type, hours, total
+             FROM ot_records WHERE empId IN (?)`,
+          [fileEmpIds]
+        );
+        for (const r of existRows) existingMap.set(recordKey(r.empId, r.date_work, r.time_start), r);
+      }
+
       for (let i = 0; i < rawData.length; i++) {
         const row = rawData[i];
         const cleanRow = {};
@@ -389,7 +427,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         const fullname = (cleanRow['ชื่อ-นามสกุล'] || '').toString().trim();
 
         if (!empId) {
-          skippedRows.push({ row: i + 2, reason: 'ไม่มีรหัสพนักงาน' });
+          skip(i + 2, 'error', 'ไม่มีรหัสพนักงาน');
           continue;
         }
 
@@ -402,22 +440,44 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         }
 
         // [Phase 2.1] เช็คสิทธิ์ทำ OT
+        // [ผลนำเข้า] ชื่อที่ใช้แสดง: ชื่อในบัญชี (ถ้ามี) ไม่งั้นใช้ชื่อในไฟล์
+        const user = userByEmpId.get(empId.toLowerCase()) || null;
+        const finalFullname = user && user.fullname ? user.fullname : fullname;
+        const who = { empId, fullname: finalFullname };   // แนบไปกับแถวที่ข้าม ให้หน้าเว็บจัดกลุ่มรายคนได้
+
         if (permissionMap.has(empId) && permissionMap.get(empId) === 0) {
           skippedNoPermission++;
-          skippedRows.push({ row: i + 2, empId, reason: 'สิทธิ์ทำ OT ถูกปิดอยู่ (HR ปิดในระบบ)' });
+          skip(i + 2, 'no_permission', 'สิทธิ์ทำ OT ถูกปิดอยู่ (HR ปิดในระบบ)', who);
           continue;
         }
 
-        const dateWork = parseExcelDate(cleanRow['วันที่']);
-        const timeStart = parseExcelTime(cleanRow['เวลาเข้า']);
-        const timeEnd = parseExcelTime(cleanRow['เวลาออก']);
+        const rawDate = cleanRow['วันที่'];
+        const rawStart = String(cleanRow['เวลาเข้า'] ?? '').trim();
+        const rawEnd = String(cleanRow['เวลาออก'] ?? '').trim();
+        const dateWork = parseExcelDate(rawDate);
+        const timeStart = parseExcelTime(rawStart);
+        const timeEnd = parseExcelTime(rawEnd);
 
         if (!dateWork) {
-          skippedRows.push({ row: i + 2, empId, reason: `รูปแบบวันที่ไม่ถูกต้อง: ${cleanRow['วันที่']}` });
+          skip(i + 2, 'error', `รูปแบบวันที่ไม่ถูกต้อง: ${rawDate || '(ว่าง)'}`, who);
+          continue;
+        }
+        // [ผลนำเข้า] แยกเหตุผลเรื่องเวลาให้ชัด (เดิมขึ้น "รูปแบบเวลาไม่ถูกต้อง" ทุกกรณี
+        //   ทั้งที่ส่วนใหญ่คือวันที่ไม่ได้มาทำงาน ช่องเวลาว่างทั้งคู่ — ไม่ใช่ข้อผิดพลาด)
+        if (!rawStart && !rawEnd) {
+          skippedNoScan++;
+          skip(i + 2, 'no_scan', 'ไม่มีเวลาสแกน (ไม่ได้มาทำงาน / วันหยุด)', { ...who, date: dateWork });
+          continue;
+        }
+        if (!rawStart || !rawEnd) {
+          skippedIncomplete++;
+          skip(i + 2, 'incomplete', rawStart ? `สแกนไม่ครบ — มีเวลาเข้า ${timeStart || rawStart} แต่ไม่มีเวลาออก`
+                                           : `สแกนไม่ครบ — มีเวลาออก ${timeEnd || rawEnd} แต่ไม่มีเวลาเข้า`,
+               { ...who, date: dateWork });
           continue;
         }
         if (!timeStart || !timeEnd) {
-          skippedRows.push({ row: i + 2, empId, reason: 'รูปแบบเวลาไม่ถูกต้อง' });
+          skip(i + 2, 'error', `รูปแบบเวลาไม่ถูกต้อง (เข้า "${rawStart}" / ออก "${rawEnd}")`, { ...who, date: dateWork });
           continue;
         }
 
@@ -425,11 +485,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         const eventKey = `${empId}|${dateWork}`;
         if (eventMap.has(eventKey)) {
           skippedSpecialEvent++;
-          skippedRows.push({
-            row: i + 2,
-            empId,
-            reason: `ติดกิจกรรมพิเศษ: ${eventMap.get(eventKey)} (${dateWork})`
-          });
+          skip(i + 2, 'special_event', `ติดกิจกรรมพิเศษ: ${eventMap.get(eventKey)}`, { ...who, date: dateWork });
           continue;
         }
 
@@ -437,7 +493,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         const key = `${empId}|${dateWork}|${timeStart}`;
         if (cancelledSet.has(key)) {
           skippedHrCancelled++;
-          skippedRows.push({ row: i + 2, empId, reason: `HR เคยยกเลิกรายการนี้แล้ว (${dateWork} ${timeStart})` });
+          skip(i + 2, 'hr_cancelled', `HR เคยยกเลิกรายการนี้แล้ว (เข้างาน ${timeStart})`, { ...who, date: dateWork });
           continue;
         }
 
@@ -445,32 +501,23 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         const lockedStatus = lockedMap.get(`${empId}|${dateWork}`);
         if (lockedStatus) {
           skippedLocked++;
-          skippedRows.push({
-            row: i + 2,
-            empId,
-            reason: `รายการวันที่ ${dateWork} อยู่ในสถานะ "${lockedStatus}" แล้ว — ไม่เขียนทับ (ถ้าต้องแก้ ให้ตีกลับก่อน)`,
-          });
+          skip(i + 2, 'locked',
+            `อยู่ในสถานะ "${lockedStatus}" แล้ว — ไม่เขียนทับ (ถ้าต้องแก้ ให้ตีกลับก่อน)`,
+            { ...who, date: dateWork });
           continue;
         }
 
         const otResult = calculateOT(dateWork, timeStart, timeEnd);
         if (!otResult) {
-          skippedRows.push({ row: i + 2, empId, reason: 'คำนวณ OT ไม่สำเร็จ' });
+          skip(i + 2, 'error', 'คำนวณ OT ไม่สำเร็จ', { ...who, date: dateWork });
           continue;
         }
 
-        const [userRows] = await connection.query(
-          'SELECT id, fullname FROM users WHERE empId = ? LIMIT 1',
-          [empId]
-        );
-        const userId = userRows.length > 0 ? userRows[0].id : null;
-        const finalFullname = userRows.length > 0 && userRows[0].fullname
-          ? userRows[0].fullname
-          : fullname;
+        const userId = user ? user.id : null;
 
         // [สถานะ] รายการใหม่เริ่มที่ 'รอยืนยัน' (รอพนักงานกดยืนยันทั้งเดือน) — เดิมใช้ชื่อเก่า 'รออนุมัติ' ซึ่งชวนเข้าใจผิด
-        const [result] = await connection.query(
-          `INSERT INTO ot_records 
+        await connection.query(
+          `INSERT INTO ot_records
             (user_id, empId, fullname, date_work, time_start, time_end, type, hours, rate, total, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'รอยืนยัน')
            ON DUPLICATE KEY UPDATE
@@ -489,8 +536,25 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
           ]
         );
 
-        if (result.affectedRows === 1) insertedCount++;
-        else if (result.affectedRows === 2) updatedCount++;
+        // [ผลนำเข้า] เทียบกับของเดิมในระบบ → เพิ่มใหม่ / อัปเดต / ไม่เปลี่ยน
+        const rKey = recordKey(empId, dateWork, timeStart);
+        const before = existingMap.get(rKey);
+        let importStatus;
+        if (!before) {
+          importStatus = 'inserted';
+          insertedCount++;
+        } else if (
+          before.time_end === timeEnd && before.type === otResult.type &&
+          Number(before.hours) === Number(otResult.hours) && Number(before.total) === Number(otResult.total)
+        ) {
+          importStatus = 'unchanged';
+          unchangedCount++;
+        } else {
+          importStatus = 'updated';
+          updatedCount++;
+        }
+        // แถวซ้ำในไฟล์เดียวกัน → แถวหลังต้องเห็นค่าที่เพิ่งบันทึก
+        existingMap.set(rKey, { time_end: timeEnd, type: otResult.type, hours: otResult.hours, total: otResult.total });
         if (missingUsers.has(empId)) missingUsers.get(empId).saved++;   // [ยังไม่มีบัญชี]
 
         uploadedData.push({
@@ -503,13 +567,18 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
           'ชั่วโมง': otResult.hours,
           'เรท': otResult.rate,
           'ยอดเงิน': otResult.total,
+          importStatus,   // [ผลนำเข้า] inserted | updated | unchanged
         });
       }
 
       await connection.commit();
       connection.release();
 
-      const baseMsg = `อัปโหลดสำเร็จ! เพิ่มใหม่ ${insertedCount} รายการ, อัปเดต ${updatedCount} รายการ`;
+      const baseMsg = `อัปโหลดสำเร็จ! เพิ่มใหม่ ${insertedCount} รายการ, อัปเดต ${updatedCount} รายการ` +
+        (unchangedCount > 0 ? `, ไม่เปลี่ยน ${unchangedCount} รายการ` : '');   // [ผลนำเข้า]
+      // [ผลนำเข้า] ไม่มีเวลาสแกน = ปกติ (ไม่ได้มาทำงาน) แยกออกจาก "ข้าม" ที่ต้องตรวจ
+      const scanMsg = skippedNoScan > 0 ? `, ไม่มีเวลาสแกน ${skippedNoScan} วัน` : '';
+      const incMsg = skippedIncomplete > 0 ? `, สแกนไม่ครบ ${skippedIncomplete} รายการ (ควรตรวจ)` : '';
       const permMsg = skippedNoPermission > 0 ? `, ข้าม ${skippedNoPermission} รายการ (สิทธิ์ทำ OT ปิด)` : '';
       const hrMsg = skippedHrCancelled > 0 ? `, ข้าม ${skippedHrCancelled} รายการ (HR เคยยกเลิก)` : '';
       const evtMsg = skippedSpecialEvent > 0 ? `, ข้าม ${skippedSpecialEvent} รายการ (ติดกิจกรรมพิเศษ)` : '';
@@ -521,14 +590,18 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         : '';
 
       res.json({
-        message: baseMsg + permMsg + hrMsg + evtMsg + lockMsg + missMsg,
+        message: baseMsg + scanMsg + incMsg + permMsg + hrMsg + evtMsg + lockMsg + missMsg,
         missingUsers: missingList,   // [ยังไม่มีบัญชี] [{ empId, fullname, rows, saved }]
         data: uploadedData,
         summary: {
           total: rawData.length,
           inserted: insertedCount,
           updated: updatedCount,
+          unchanged: unchangedCount,              // [ผลนำเข้า]
           skipped: skippedRows.length,
+          skipped_no_scan: skippedNoScan,         // [ผลนำเข้า] ไม่ใช่ข้อผิดพลาด
+          skipped_incomplete: skippedIncomplete,  // [ผลนำเข้า] ควรตรวจ
+          errors: skippedRows.filter((s) => s.kind === 'error').length,   // [ผลนำเข้า] ข้อมูลผิดรูปแบบ
           skipped_no_permission: skippedNoPermission,
           skipped_hr_cancelled: skippedHrCancelled,
           skipped_special_event: skippedSpecialEvent, // [Phase 2.4]
