@@ -336,6 +336,14 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
       const permissionMap = new Map();
       for (const u of permRows) permissionMap.set(u.empId, u.can_do_ot);
 
+      // [ยังไม่มีบัญชี] รหัสที่มีบัญชีแล้ว (ตัวเล็ก/ไม่มีช่องว่าง เทียบแบบเดียวกับตอน login)
+      //   รหัสในไฟล์ที่ไม่อยู่ในนี้ = ยังไม่มีบัญชีในระบบ (บัญชีมาจาก SSO ของมหาวิทยาลัย ระบบนี้ไม่สร้างเอง)
+      //   → ยังบันทึก OT ไว้เหมือนเดิม แต่ส่งรายชื่อกลับไปเตือน HR ว่ายังไม่มีใครกดยืนยันรายการเหล่านี้ได้
+      const knownEmpIds = new Set(
+        permRows.filter((u) => u.empId).map((u) => String(u.empId).trim().toLowerCase())
+      );
+      const missingUsers = new Map();   // empId → { empId, fullname, rows, saved }
+
       // [Phase 2.1.5] set ของ record ที่ HR ยกเลิก
       // ⚠️ FIX: ใช้ DATE_FORMAT แทน toISOString กัน timezone shift
       // [กันเขียนทับ] FIX: เวลาใน DB เป็น '08:30:00' แต่ไฟล์ import เป็น '08:30' → เดิม key ไม่เคยตรงกัน
@@ -383,6 +391,14 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         if (!empId) {
           skippedRows.push({ row: i + 2, reason: 'ไม่มีรหัสพนักงาน' });
           continue;
+        }
+
+        // [ยังไม่มีบัญชี] จดรหัสที่ยังไม่มีบัญชี (นับทุกแถว ก่อนจะถูกข้ามด้วยเหตุผลอื่น)
+        if (!knownEmpIds.has(empId.toLowerCase())) {
+          const m = missingUsers.get(empId) || { empId, fullname: '', rows: 0, saved: 0 };
+          m.rows++;
+          if (!m.fullname && fullname) m.fullname = fullname;
+          missingUsers.set(empId, m);
         }
 
         // [Phase 2.1] เช็คสิทธิ์ทำ OT
@@ -475,6 +491,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
 
         if (result.affectedRows === 1) insertedCount++;
         else if (result.affectedRows === 2) updatedCount++;
+        if (missingUsers.has(empId)) missingUsers.get(empId).saved++;   // [ยังไม่มีบัญชี]
 
         uploadedData.push({
           'รหัสพนักงาน': empId,
@@ -497,9 +514,15 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
       const hrMsg = skippedHrCancelled > 0 ? `, ข้าม ${skippedHrCancelled} รายการ (HR เคยยกเลิก)` : '';
       const evtMsg = skippedSpecialEvent > 0 ? `, ข้าม ${skippedSpecialEvent} รายการ (ติดกิจกรรมพิเศษ)` : '';
       const lockMsg = skippedLocked > 0 ? `, ข้าม ${skippedLocked} รายการ (ยืนยัน/อนุมัติไปแล้ว)` : '';
+      // [ยังไม่มีบัญชี] เตือนรหัสที่ยังไม่มีบัญชีในระบบ (แค่แจ้ง — ระบบไม่สร้างบัญชีเอง)
+      const missingList = [...missingUsers.values()];
+      const missMsg = missingList.length > 0
+        ? ` ⚠️ พบรหัสพนักงาน ${missingList.length} รหัสที่ยังไม่มีบัญชีในระบบ`
+        : '';
 
       res.json({
-        message: baseMsg + permMsg + hrMsg + evtMsg + lockMsg,
+        message: baseMsg + permMsg + hrMsg + evtMsg + lockMsg + missMsg,
+        missingUsers: missingList,   // [ยังไม่มีบัญชี] [{ empId, fullname, rows, saved }]
         data: uploadedData,
         summary: {
           total: rawData.length,

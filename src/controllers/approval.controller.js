@@ -48,13 +48,17 @@ export const confirmMonth = async (req, res) => {
     await conn.beginTransaction();
 
     // ดึง record ของตัวเอง เดือน/ปีนั้น ที่ยังอยู่สถานะ "ก่อนยืนยัน"
+    // [ยังไม่มีบัญชี] FIX: รวมรายการที่ import ไว้ "ก่อนพนักงานมีบัญชี" ด้วย
+    //   ตอน import ถ้ารหัสนั้นยังไม่มีบัญชี (บัญชีมาจาก SSO) → user_id = NULL
+    //   เดิมหาด้วย user_id อย่างเดียว → พอพนักงานได้บัญชีแล้ว เห็นรายการ (หน้าโอทีของฉันหาด้วยรหัสพนักงาน)
+    //   แต่กดยืนยันไม่ได้ ขึ้น "ไม่มีรายการ OT ที่รอยืนยัน" → ตอนนี้นับรายการที่ user_id ว่าง + รหัสพนักงานตรงกันด้วย
     const ph = CONFIRMABLE_STATUSES.map(() => "?").join(",");
     const [records] = await conn.query(
       `SELECT id, status FROM ot_records
-        WHERE user_id = ?
+        WHERE (user_id = ? OR (user_id IS NULL AND empId = ?))
           AND MONTH(date_work) = ? AND YEAR(date_work) = ?
           AND status IN (${ph})`,
-      [req.user.id, month, year, ...CONFIRMABLE_STATUSES]
+      [req.user.id, req.user.empId ?? "", month, year, ...CONFIRMABLE_STATUSES]
     );
 
     if (records.length === 0) {
@@ -65,11 +69,12 @@ export const confirmMonth = async (req, res) => {
     const ids = records.map((r) => r.id);
 
     // อัปเดตสถานะทั้งก้อน → 'รอหัวหน้า' (confirm ทำโดย user เอง ไม่ใช่ approver จึงไม่ตั้ง approver_id)
+    // [ยังไม่มีบัญชี] ผูกเจ้าของรายการ (user_id) ไปพร้อมกัน — รายการที่ import ไว้ก่อนมีบัญชีจะได้มีเจ้าของ
     await conn.query(
       `UPDATE ot_records
-          SET status = ?, approver_id = NULL, approved_at = NULL
+          SET status = ?, user_id = ?, approver_id = NULL, approved_at = NULL
         WHERE id IN (${ids.map(() => "?").join(",")})`,
-      [FLOW.SUPERVISOR, ...ids]
+      [FLOW.SUPERVISOR, req.user.id, ...ids]
     );
 
     // log ทีละ record (action = confirm) — bulk insert
