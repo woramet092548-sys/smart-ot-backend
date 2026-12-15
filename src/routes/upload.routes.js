@@ -57,50 +57,245 @@ const parseExcelTime = (rawTime) => {
 // แปลงวันที่
 // [Phase 2.6] แก้บั๊ก: เดิมมี logic "เดาสลับวัน/เดือน" เมื่ออ่าน serial number
 //   ทำให้วันที่เพี้ยน (เช่น 1/2/2026 กลายเป็น พ.ค.) — ลบทิ้งแล้ว
-//   ตอนนี้บังคับอ่านทุกเซลล์เป็น "ข้อความ" ตั้งแต่ตอน readFile (cellText:true)
-//   จึงไม่มี serial number เข้ามาอีก → parse เป็น D/M/Y แบบไทยตรงๆ
-//   (ยังเผื่อ fallback serial ไว้ กันไฟล์แปลก แต่ "ไม่สลับวัน/เดือน")
+//
+// [วันที่ทน] อ่านวันที่ให้ทนขึ้น (ข้อติอาจารย์ "ข้อมูลแปลก" — 15 ธ.ค. 69)
+//   1) เซลล์วันที่ของ Excel → อ่านจาก "ค่าจริง" ของเซลล์ (ดู readRowsFromFile)
+//      ไม่ขึ้นกับรูปแบบการแสดงผล (เดิมอ่านจากตัวหนังสือที่เห็น → ถ้าเครื่องตั้งแบบ เดือน/วัน วันที่จะสลับ)
+//   2) วันที่ที่พิมพ์เป็นข้อความ รองรับเพิ่ม:
+//      - ตัวคั่น / - .   เช่น 1/2/2569, 01-02-2026, 1.2.69
+//      - ปีขึ้นก่อน      เช่น 2026-02-01, 2569/02/01 (ปี พ.ศ. แปลงให้)
+//      - ชื่อเดือน        เช่น 1 ก.พ. 2569, 1 กุมภาพันธ์ 69, 1-Feb-26, Feb 1, 2026
+//      - มีเวลาต่อท้าย    เช่น 1/2/2569 08:30 (ตัดเวลาทิ้ง)
+//      - ปี 2 หลัก: เดาให้เป็นปีที่ใกล้ปัจจุบัน (26 = 2026, 69 = พ.ศ. 2569)
+//   3) ตรวจว่าเป็นวันที่มีจริง (เช่น 30/2 = ผิด) และบอกเหตุผลชัด ๆ แทน "รูปแบบไม่ถูกต้อง"
+//   4) ตรวจทั้งไฟล์ (analyzeDates): ไฟล์เป็นแบบ เดือน/วัน/ปี ไหม, ปน 2 แบบไหม,
+//      มีแถวที่น่าจะพิมพ์สลับวัน/เดือนไหม → ส่งคำเตือนกลับไปแสดงในหน้าผลนำเข้า
 // ─────────────────────────────────────────────────────────────
-const parseExcelDate = (rawDate) => {
-  if (rawDate === null || rawDate === undefined || rawDate === '') return null;
+const MONTH_TH_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+const MONTH_TH_FULL = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
+  'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+const MONTH_EN = ['january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december'];
 
-  const str = String(rawDate).trim();
+// ชื่อเดือน (ตัดจุด/ช่องว่าง ตัวเล็ก) → เลขเดือน
+const MONTH_BY_NAME = new Map();
+MONTH_TH_SHORT.forEach((m, i) => MONTH_BY_NAME.set(m.replace(/[.\s]/g, ''), i + 1));   // มค, กพ, มีค ...
+MONTH_TH_FULL.forEach((m, i) => MONTH_BY_NAME.set(m, i + 1));
+MONTH_EN.forEach((m, i) => { MONTH_BY_NAME.set(m, i + 1); MONTH_BY_NAME.set(m.slice(0, 3), i + 1); });
+MONTH_BY_NAME.set('sept', 9);
+const monthFromName = (name) => MONTH_BY_NAME.get(String(name).toLowerCase().replace(/[.\s]/g, '')) || null;
 
-  // รูปแบบ ISO: YYYY-MM-DD
-  if (str.match(/^\d{4}-\d{2}-\d{2}/)) {
-    return str.substring(0, 10);
+const pad2 = (n) => String(n).padStart(2, '0');
+
+// 'YYYY-MM-DD' → '2 ก.พ. 2569' (ใช้ในข้อความแจ้งเตือน)
+const fmtDateTh = (iso) => {
+  const [y, m, d] = String(iso).split('-').map(Number);
+  return y && m && d ? `${d} ${MONTH_TH_SHORT[m - 1]} ${y + 543}` : String(iso);
+};
+
+// ปี → ค.ศ. 4 หลัก
+//   - ปี 2 หลัก: ถ้า 20xx ไม่เกินปีหน้า ถือเป็น ค.ศ. (26 → 2026) ไม่งั้นถือเป็น พ.ศ. 25xx (69 → 2569 → 2026)
+//   - ปี > 2400 = พ.ศ. → ลบ 543
+const normYear = (y, digits) => {
+  if (digits <= 2) {
+    const nextYear = new Date().getFullYear() + 1;
+    return 2000 + y <= nextYear ? 2000 + y : 2500 + y - 543;
   }
+  return y > 2400 ? y - 543 : y;
+};
 
-  // รูปแบบไทย: D/M/Y (วัน/เดือน/ปี) — มาตรฐานหลักของระบบ
-  if (str.includes('/')) {
-    const parts = str.split('/');
-    if (parts.length === 3) {
-      const day = parts[0].padStart(2, '0');
-      const month = parts[1].padStart(2, '0');
-      let year = parseInt(parts[2], 10);
-      if (isNaN(year)) return null;
-      if (year > 2500) year -= 543;   // พ.ศ. → ค.ศ.
-      else if (year < 100) year += 2000;
-      // กันค่าผิดช่วง
-      if (Number(month) < 1 || Number(month) > 12) return null;
-      if (Number(day) < 1 || Number(day) > 31) return null;
-      return `${year}-${month}-${day}`;
-    }
-  }
+// ปี/เดือน/วัน → 'YYYY-MM-DD' (null ถ้าไม่ใช่วันที่มีจริง เช่น 30 ก.พ. หรือปีเพี้ยน)
+const toIsoDate = (y, m, d) => {
+  if (!(y >= 2000 && y <= 2100) || !(m >= 1 && m <= 12) || !(d >= 1 && d <= 31)) return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCMonth() !== m - 1) return null;   // เช่น 30/2 → เลื่อนไป มี.ค. = ไม่มีวันนั้นจริง
+  return `${y}-${pad2(m)}-${pad2(d)}`;
+};
 
-  // Fallback: เผื่อยังมี serial number หลุดเข้ามา (เช่นไฟล์ .xlsx แปลกๆ)
-  // [Phase 2.6] อ่าน serial ตรงๆ ตามจริง — ไม่สลับวัน/เดือนอีกต่อไป
-  const num = Number(rawDate);
-  if (!isNaN(num) && num > 10000) {
-    const ms = Math.round((num - 25569) * 86400 * 1000);
-    const d = new Date(ms);
-    const y = d.getUTCFullYear();
-    const mo = (d.getUTCMonth() + 1).toString().padStart(2, '0');
-    const da = d.getUTCDate().toString().padStart(2, '0');
-    return `${y}-${mo}-${da}`;
-  }
+// เลขวันที่ของ Excel (serial) → 'YYYY-MM-DD' (คิดแบบ UTC ไม่เพี้ยนตามโซนเวลา)
+//   date1904 = ไฟล์จาก Excel บน Mac รุ่นเก่าที่นับวันเริ่มปี 1904
+const serialToIso = (value, date1904 = false) => {
+  let n = Math.floor(Number(value));
+  if (date1904) n += 1462;
+  if (!(n > 36000 && n < 73000)) return null;   // ~ปี 1998–2099 นอกช่วงนี้ไม่ใช่วันที่ทำงานแน่
+  const d = new Date(Math.round((n - 25569) * 86400 * 1000));
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+};
+
+// แยกข้อความวันที่เป็นส่วน ๆ (ยังไม่ตัดสินว่าอะไรคือวัน/เดือน)
+//   { kind:'ymd', y, yDigits, m, d }        ปีขึ้นก่อน
+//   { kind:'numeric', a, b, y, yDigits }    เลข 3 ส่วน (a/b = วัน/เดือน หรือ เดือน/วัน)
+//   { kind:'named', d, m, y, yDigits }      มีชื่อเดือน
+const splitDateText = (raw) => {
+  let s = String(raw ?? '').trim();
+  if (!s) return null;
+  // ตัดเวลาที่ต่อท้าย เช่น "1/2/2569 08:30", "2026-02-01 00:00:00", "1/2/2569 8.30 น."
+  s = s.replace(/[T\s]+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?(?:\.\d+)?\s*(?:น\.?|[ap]\.?\s*m\.?)?\s*$/i, '').trim();
+
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return { kind: 'ymd', y: +m[1], yDigits: 4, m: +m[2], d: +m[3] };
+
+  m = s.match(/^(\d{1,2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{4}|\d{2})$/);
+  if (m) return { kind: 'numeric', a: +m[1], b: +m[2], y: +m[3], yDigits: m[3].length };
+
+  // "1 ก.พ. 2569" / "1-Feb-26" / "1 กุมภาพันธ์ 69"
+  m = s.match(/^(\d{1,2})[\s\-/]*([A-Za-z฀-๿.]+)[\s\-/,]*(\d{4}|\d{2})$/);
+  if (m && monthFromName(m[2])) return { kind: 'named', d: +m[1], m: monthFromName(m[2]), y: +m[3], yDigits: m[3].length };
+
+  // "Feb 1, 2026"
+  m = s.match(/^([A-Za-z฀-๿.]+)\s*(\d{1,2}),?\s*(\d{4}|\d{2})$/);
+  if (m && monthFromName(m[1])) return { kind: 'named', d: +m[2], m: monthFromName(m[1]), y: +m[3], yDigits: m[3].length };
 
   return null;
+};
+
+// แปลงวันที่ 1 ช่อง → { date: 'YYYY-MM-DD' | null, reason? }
+//   order = 'DMY' (วัน/เดือน/ปี — มาตรฐานไทย, ค่าเริ่มต้น) หรือ 'MDY' (เดือน/วัน/ปี — แบบอเมริกัน)
+const parseDateCell = (rawDate, order = 'DMY') => {
+  const str = String(rawDate ?? '').trim();
+  if (!str) return { date: null, reason: 'ไม่มีวันที่ (ช่องวันที่ว่าง)' };
+
+  const p = splitDateText(str);
+  if (p) {
+    let y, m, d;
+    if (p.kind === 'numeric') {
+      [d, m] = order === 'MDY' ? [p.b, p.a] : [p.a, p.b];
+    } else {
+      d = p.d; m = p.m;
+    }
+    y = normYear(p.y, p.yDigits);
+    const iso = toIsoDate(y, m, d);
+    if (iso) return { date: iso };
+
+    // บอกเหตุผลให้ชัด
+    if (p.kind === 'numeric' && order === 'DMY' && m > 12 && d <= 12) {
+      return { date: null, reason: `วันที่ "${str}" ไม่มีเดือน ${m} — น่าจะเป็นแบบ เดือน/วัน/ปี (สลับวัน/เดือน)` };
+    }
+    if (!(y >= 2000 && y <= 2100)) return { date: null, reason: `วันที่ "${str}" ปีไม่ถูกต้อง` };
+    if (m < 1 || m > 12) return { date: null, reason: `วันที่ "${str}" ไม่มีเดือน ${m}` };
+    return { date: null, reason: `วันที่ "${str}" ไม่มีจริงในปฏิทิน (เดือน ${MONTH_TH_SHORT[m - 1]} ไม่มีวันที่ ${d})` };
+  }
+
+  // Fallback: เลข serial ของ Excel ที่หลุดมาเป็นตัวเลข (เช่น CSV ที่ export จากโปรแกรมอื่น)
+  // [Phase 2.6] อ่าน serial ตรง ๆ ตามจริง — ไม่สลับวัน/เดือน
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const iso = serialToIso(str);
+    if (iso) return { date: iso };
+  }
+
+  return { date: null, reason: `อ่านวันที่ไม่ได้: "${str}" (ใช้รูปแบบ วัน/เดือน/ปี เช่น 1/2/2569)` };
+};
+
+// ตรวจวันที่ "ทั้งไฟล์" ก่อนบันทึก → { order, parsed[], notes[] }
+//   parsed[i] = ผลของแถว i (เพิ่ม suspect = { readAs, maybe } ถ้าน่าจะพิมพ์สลับวัน/เดือน)
+//   notes     = ข้อความแจ้งเตือนสำหรับหน้าผลนำเข้า [{ level: 'info'|'warn', text }]
+const analyzeDates = (rows, dateMeta = {}) => {
+  const rawDates = rows.map((row) => {
+    const k = Object.keys(row).find((h) => h.trim() === 'วันที่');
+    return k ? row[k] : '';
+  });
+  const notes = [];
+
+  // 1) ไฟล์ใช้ วัน/เดือน หรือ เดือน/วัน
+  //    - หลักฐาน: แถวที่ตัดสินได้แน่ (ตัวเลขช่องใดช่องหนึ่งเกิน 12)
+  //    - ลองอ่านทั้ง 2 แบบ แล้วดูว่าแบบไหน "วันที่อยู่เดือนเดียวกันมากกว่า" (ไฟล์สแกนนิ้วปกติเป็นเดือนเดียว)
+  //    → เปลี่ยนเป็น เดือน/วัน เฉพาะเมื่อไม่มีหลักฐานแบบ วัน/เดือน เลย และอ่านแบบ เดือน/วัน แล้วสมเหตุสมผลกว่า
+  //      (กันกรณีไฟล์ไทยวันที่ 1–12 แล้วพิมพ์ผิดแถวเดียวเป็น 2/13 → จะไม่พลิกทั้งไฟล์)
+  const dmyRows = [];
+  const mdyRows = [];
+  rawDates.forEach((raw, i) => {
+    const p = splitDateText(raw);
+    if (p?.kind !== 'numeric') return;
+    if (p.a > 12 && p.b <= 12) dmyRows.push(i + 2);
+    else if (p.b > 12 && p.a <= 12) mdyRows.push(i + 2);
+  });
+  const stats = (list) => {
+    const byMonth = new Map();
+    let valid = 0;
+    for (const p of list) {
+      if (!p.date) continue;
+      valid++;
+      const ym = p.date.slice(0, 7);
+      byMonth.set(ym, (byMonth.get(ym) || 0) + 1);
+    }
+    const [mainYm, mainCount] = [...byMonth.entries()].sort((a, b) => b[1] - a[1])[0] || [null, 0];
+    return { valid, months: byMonth.size, mainYm, conc: valid ? mainCount / valid : 0 };
+  };
+  const parsedDMY = rawDates.map((raw) => parseDateCell(raw, 'DMY'));
+  const parsedMDY = rawDates.map((raw) => parseDateCell(raw, 'MDY'));
+  const sD = stats(parsedDMY);
+  const sM = stats(parsedMDY);
+  const order = dmyRows.length === 0 && sM.valid >= sD.valid && (
+    (mdyRows.length > 0 && sM.conc >= sD.conc) ||        // มีหลักฐาน เดือน/วัน และอ่านแล้วไม่แย่กว่า
+    (mdyRows.length === 0 && sM.conc >= 0.6 && sD.conc < 0.6)   // ไม่มีหลักฐาน แต่ วัน/เดือน ทำให้วันที่กระจายหลายเดือน
+  ) ? 'MDY' : 'DMY';
+
+  if (order === 'MDY') {
+    const ex = mdyRows[0] ?? (rawDates.findIndex((r) => splitDateText(r)?.kind === 'numeric') + 2);
+    notes.push({
+      level: 'warn',
+      text: `วันที่ในไฟล์เป็นแบบ เดือน/วัน/ปี (เช่น "${rawDates[ex - 2]}" แถว ${ex}) ` +
+        'ระบบอ่านเป็น เดือน/วัน ให้อัตโนมัติแล้ว — กรุณากดดูรายวันเพื่อตรวจว่าวันที่ถูกต้อง',
+    });
+  } else if (mdyRows.length > 0) {
+    notes.push({
+      level: 'warn',
+      text: (dmyRows.length > 0
+        ? `คอลัมน์วันที่ปน 2 แบบ: วัน/เดือน/ปี (เช่น แถว ${dmyRows[0]}) และ เดือน/วัน/ปี `
+        : 'พบวันที่แบบ เดือน/วัน/ปี ') +
+        `(แถว ${mdyRows.slice(0, 5).join(', ')}${mdyRows.length > 5 ? ' ...' : ''}) — ระบบอ่านเป็น วัน/เดือน/ปี ` +
+        'แถวที่เป็น เดือน/วัน จึงยังไม่บันทึก กรุณาแก้ไฟล์ให้เป็นแบบเดียวกันแล้วนำเข้าใหม่',
+    });
+  }
+
+  // 2) ผลการแปลงทุกแถวตามแบบที่เลือก
+  const parsed = order === 'MDY' ? parsedMDY : parsedDMY;
+
+  // 3) แถวที่วันที่หลุดจาก "เดือนหลัก" ของไฟล์ แต่ถ้าสลับวัน/เดือนแล้วจะอยู่ในเดือนหลักพอดี
+  //    → น่าจะพิมพ์สลับ (เช่น ไฟล์ ก.พ. ทั้งไฟล์ มีแถวเดียวเป็น 2/3/2569 = 2 มี.ค.)
+  const st = order === 'MDY' ? sM : sD;
+  const mainYm = st.mainYm;
+  let suspectCount = 0;
+  if (mainYm && st.valid >= 5 && st.conc >= 0.6) {
+    for (const p of parsed) {
+      if (!p.date || p.date.slice(0, 7) === mainYm) continue;
+      const [y, m, d] = p.date.split('-').map(Number);
+      if (d > 12 || d === m) continue;
+      const swapped = toIsoDate(y, d, m);
+      if (swapped && swapped.slice(0, 7) === mainYm) {
+        p.suspect = { readAs: p.date, maybe: swapped };
+        suspectCount++;
+      }
+    }
+  }
+  if (suspectCount > 0) {
+    const [my, mm] = mainYm.split('-').map(Number);
+    notes.push({
+      level: 'warn',
+      text: `${suspectCount} แถวมีวันที่หลุดจากเดือน ${MONTH_TH_FULL[mm - 1]} ${my + 543} ทั้งที่แถวอื่นเกือบทั้งหมดอยู่เดือนนี้ ` +
+        '— น่าจะพิมพ์สลับวัน/เดือน แถวเหล่านี้ยังไม่บันทึก (ดูในกล่อง "ต้องตรวจ") แก้ไฟล์แล้วนำเข้าใหม่ได้เลย',
+    });
+  }
+
+  // 3.1) วันที่กระจายหลายเดือน (ปกติไฟล์สแกนนิ้วเป็นเดือนเดียว) — แค่เตือนให้ตรวจ
+  if (st.valid >= 5 && st.months >= 3 && st.conc < 0.6) {
+    notes.push({
+      level: 'warn',
+      text: `วันที่ในไฟล์กระจายอยู่ ${st.months} เดือน (ปกติไฟล์สแกนนิ้วเป็นเดือนเดียว) ` +
+        '— กรุณากดดูรายวันว่าวันที่ถูกต้อง ถ้าวันกับเดือนสลับกัน ให้แก้ไฟล์เป็นแบบ วัน/เดือน/ปี แล้วนำเข้าใหม่',
+    });
+  }
+
+  // 4) เซลล์วันที่ของ Excel ปนกับวันที่ที่พิมพ์เป็นข้อความ (แค่แจ้งให้รู้ — อ่านได้ถูกทั้งคู่แล้ว)
+  if (dateMeta.excelDateCells > 0 && dateMeta.textDateCells > 0) {
+    notes.push({
+      level: 'info',
+      text: `คอลัมน์วันที่มีทั้งเซลล์วันที่ของ Excel (${dateMeta.excelDateCells} แถว) และวันที่ที่พิมพ์เป็นข้อความ ` +
+        `(${dateMeta.textDateCells} แถว) — ระบบอ่านได้ทั้งสองแบบแล้ว (เซลล์วันที่ของ Excel อ่านจากค่าจริง ไม่ขึ้นกับรูปแบบการแสดงผล)`,
+    });
+  }
+
+  return { order, parsed, notes };
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -209,7 +404,7 @@ const calculateOT = (dateWork, timeStart, timeEnd) => {
 //      เดิมอ่านด้วย latin1 → หัวคอลัมน์ภาษาไทยเพี้ยน → ทุกแถวถูกข้าม "ไม่มีรหัสพนักงาน"
 //      → ตอนนี้ถอดด้วย TextDecoder('windows-874') ได้ภาษาไทยถูกต้อง
 //   2) เดิม xlsx "เดาชนิดข้อมูล" ใน CSV เอง → วันที่ปี พ.ศ. เช่น 1/5/2569 กลายเป็น 1/5/69 → ปี 2069
-//      → ตอนนี้ใส่ raw:true ให้อ่านทุกช่องเป็นข้อความตรงตามไฟล์ แล้วให้ parseExcelDate แปลงเอง
+//      → ตอนนี้ใส่ raw:true ให้อ่านทุกช่องเป็นข้อความตรงตามไฟล์ แล้วให้ parseDateCell แปลงเอง
 // ─────────────────────────────────────────────────────────────
 
 // [CSV fix] แปลงไบต์ของไฟล์ CSV → ข้อความ (รองรับ UTF-8 และภาษาไทย Windows-874)
@@ -245,11 +440,42 @@ const readRowsFromFile = (filePath, originalName) => {
   }
 
   const sheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[sheetName];
+
+  // [วันที่ทน] เซลล์ "วันที่" ที่เป็นวันที่จริงของ Excel (ชนิดตัวเลข) → ใช้ค่าจริงของเซลล์แปลงเป็น YYYY-MM-DD
+  //   เดิมใช้ตัวหนังสือที่แสดงในเซลล์ ซึ่งขึ้นกับการตั้งค่าเครื่อง (ไทย = 1/2/2026, อเมริกัน = 2/1/2026)
+  //   → ไฟล์เดียวกันเปิดคนละเครื่อง วันที่อาจสลับวัน/เดือนได้ ตอนนี้ไม่ขึ้นกับการแสดงผลแล้ว
+  const dateMeta = { excelDateCells: 0, textDateCells: 0 };
+  if (ext !== 'csv' && sheet && sheet['!ref']) {
+    const range = xlsx.utils.decode_range(sheet['!ref']);
+    const headerRow = range.s.r;
+    let dateCol = -1;
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const h = sheet[xlsx.utils.encode_cell({ r: headerRow, c })];
+      if (h && String(h.w ?? h.v ?? '').trim() === 'วันที่') { dateCol = c; break; }
+    }
+    if (dateCol >= 0) {
+      const date1904 = !!workbook.Workbook?.WBProps?.date1904;
+      for (let r = headerRow + 1; r <= range.e.r; r++) {
+        const cell = sheet[xlsx.utils.encode_cell({ r, c: dateCol })];
+        if (!cell || cell.v === undefined || cell.v === null || String(cell.v).trim() === '') continue;
+        const iso = cell.t === 'n' ? serialToIso(cell.v, date1904) : null;
+        if (iso) {
+          cell.w = iso;   // sheet_to_json (raw:false) จะอ่านค่านี้แทนตัวหนังสือที่แสดง
+          dateMeta.excelDateCells++;
+        } else {
+          dateMeta.textDateCells++;
+        }
+      }
+    }
+  }
+
   // raw:false → ได้ค่าที่ฟอร์แมตเป็นข้อความ (วันที่เป็น string ตามที่เห็นในเซลล์)
-  return xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], {
+  const rows = xlsx.utils.sheet_to_json(sheet, {
     raw: false,
     defval: '',
   });
+  return { rows, dateMeta };
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -301,7 +527,7 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
     }
 
     // [Phase 2.6] อ่านไฟล์ผ่าน helper (จัดการ csv + บังคับข้อความ)
-    const rawData = readRowsFromFile(req.file.path, originalName);
+    const { rows: rawData, dateMeta } = readRowsFromFile(req.file.path, originalName);
     fs.unlinkSync(req.file.path);
 
     if (rawData.length === 0) {
@@ -317,6 +543,9 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
                  '(ต้องมีคอลัมน์: รหัสพนักงาน, ชื่อ-นามสกุล, วันที่, เวลาเข้า, เวลาออก)',
       });
     }
+
+    // [วันที่ทน] ตรวจวันที่ทั้งไฟล์ก่อน (แบบ วัน/เดือน หรือ เดือน/วัน, แถวที่น่าจะพิมพ์สลับ)
+    const dateCheck = analyzeDates(rawData, dateMeta);
 
     const connection = await pool.getConnection();
     const uploadedData = [];
@@ -454,12 +683,13 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         const rawDate = cleanRow['วันที่'];
         const rawStart = String(cleanRow['เวลาเข้า'] ?? '').trim();
         const rawEnd = String(cleanRow['เวลาออก'] ?? '').trim();
-        const dateWork = parseExcelDate(rawDate);
+        const dateInfo = dateCheck.parsed[i];   // [วันที่ทน] แปลงไว้แล้วตอนตรวจทั้งไฟล์
+        const dateWork = dateInfo.date;
         const timeStart = parseExcelTime(rawStart);
         const timeEnd = parseExcelTime(rawEnd);
 
         if (!dateWork) {
-          skip(i + 2, 'error', `รูปแบบวันที่ไม่ถูกต้อง: ${rawDate || '(ว่าง)'}`, who);
+          skip(i + 2, 'error', dateInfo.reason || `รูปแบบวันที่ไม่ถูกต้อง: ${rawDate || '(ว่าง)'}`, who);
           continue;
         }
         // [ผลนำเข้า] แยกเหตุผลเรื่องเวลาให้ชัด (เดิมขึ้น "รูปแบบเวลาไม่ถูกต้อง" ทุกกรณี
@@ -478,6 +708,16 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
         }
         if (!timeStart || !timeEnd) {
           skip(i + 2, 'error', `รูปแบบเวลาไม่ถูกต้อง (เข้า "${rawStart}" / ออก "${rawEnd}")`, { ...who, date: dateWork });
+          continue;
+        }
+        // [วันที่ทน] วันที่น่าจะพิมพ์สลับวัน/เดือน (หลุดจากเดือนหลักของไฟล์) → ไม่บันทึก ให้ HR แก้ไฟล์
+        //   กันรายการ OT ไปโผล่ในเดือนผิด (เช่น ตั้งใจ 3 ก.พ. แต่พิมพ์ 2/3 → กลายเป็น 2 มี.ค.)
+        if (dateInfo.suspect) {
+          skip(i + 2, 'error',
+            `วันที่ "${rawDate}" อ่านได้ ${fmtDateTh(dateInfo.suspect.readAs)} แต่แถวอื่นเกือบทั้งหมดเป็นเดือน ` +
+            `${MONTH_TH_SHORT[Number(dateInfo.suspect.maybe.slice(5, 7)) - 1]} — น่าจะสลับวัน/เดือน ` +
+            `(ถ้าตั้งใจเป็น ${fmtDateTh(dateInfo.suspect.maybe)} ให้แก้ไฟล์แล้วนำเข้าใหม่)`,
+            who);
           continue;
         }
 
@@ -592,6 +832,13 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
       res.json({
         message: baseMsg + scanMsg + incMsg + permMsg + hrMsg + evtMsg + lockMsg + missMsg,
         missingUsers: missingList,   // [ยังไม่มีบัญชี] [{ empId, fullname, rows, saved }]
+        // [วันที่ทน] ผลตรวจวันที่ทั้งไฟล์ → notes = [{ level: 'info'|'warn', text }]
+        dateCheck: {
+          order: dateCheck.order,
+          excelDateCells: dateMeta.excelDateCells,
+          textDateCells: dateMeta.textDateCells,
+          notes: dateCheck.notes,
+        },
         data: uploadedData,
         summary: {
           total: rawData.length,
