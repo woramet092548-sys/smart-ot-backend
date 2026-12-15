@@ -59,8 +59,12 @@ const parseExcelTime = (rawTime) => {
 //   ทำให้วันที่เพี้ยน (เช่น 1/2/2026 กลายเป็น พ.ค.) — ลบทิ้งแล้ว
 //
 // [วันที่ทน] อ่านวันที่ให้ทนขึ้น (ข้อติอาจารย์ "ข้อมูลแปลก" — 15 ธ.ค. 69)
-//   1) เซลล์วันที่ของ Excel → อ่านจาก "ค่าจริง" ของเซลล์ (ดู readRowsFromFile)
-//      ไม่ขึ้นกับรูปแบบการแสดงผล (เดิมอ่านจากตัวหนังสือที่เห็น → ถ้าเครื่องตั้งแบบ เดือน/วัน วันที่จะสลับ)
+//   1) เซลล์วันที่ของ Excel → ยังอ่าน "ตามที่แสดงในเซลล์" (สิ่งที่ HR เห็น = สิ่งที่ตั้งใจ)
+//      ⚠️ ห้ามเปลี่ยนไปอ่านค่าจริงของเซลล์แทน — ลองแล้ว 15 ธ.ค. 69 ไฟล์อาจารย์พังทันที:
+//         ไฟล์ถูกพิมพ์ในเครื่องที่ตั้งวันที่แบบอเมริกัน พิมพ์ "4/2/2026" (ตั้งใจ 4 ก.พ.) Excel เก็บค่าเป็น 2 เม.ย.
+//         แต่แสดง "4/2/26" → ตัวหนังสือที่แสดงถูก ค่าจริงผิด (วันที่ 13–28 Excel แปลงไม่ได้เลยเก็บเป็นข้อความ
+//         = ที่มาของ "เซลล์วันที่ 60 แถว + ข้อความ 80 แถว")
+//      ค่าจริงใช้แค่เทียบ แล้วแจ้งในหน้าผลว่า Excel เก็บค่าไม่ตรงกับที่แสดงกี่เซลล์ (ดู readRowsFromFile + analyzeDates)
 //   2) วันที่ที่พิมพ์เป็นข้อความ รองรับเพิ่ม:
 //      - ตัวคั่น / - .   เช่น 1/2/2569, 01-02-2026, 1.2.69
 //      - ปีขึ้นก่อน      เช่น 2026-02-01, 2569/02/01 (ปี พ.ศ. แปลงให้)
@@ -286,12 +290,34 @@ const analyzeDates = (rows, dateMeta = {}) => {
     });
   }
 
-  // 4) เซลล์วันที่ของ Excel ปนกับวันที่ที่พิมพ์เป็นข้อความ (แค่แจ้งให้รู้ — อ่านได้ถูกทั้งคู่แล้ว)
+  // 4) เซลล์วันที่ของ Excel ปนกับวันที่ที่พิมพ์เป็นข้อความ (แค่แจ้งให้รู้ — ระบบอ่านตามที่แสดงในเซลล์ทั้งคู่)
   if (dateMeta.excelDateCells > 0 && dateMeta.textDateCells > 0) {
     notes.push({
       level: 'info',
       text: `คอลัมน์วันที่มีทั้งเซลล์วันที่ของ Excel (${dateMeta.excelDateCells} แถว) และวันที่ที่พิมพ์เป็นข้อความ ` +
-        `(${dateMeta.textDateCells} แถว) — ระบบอ่านได้ทั้งสองแบบแล้ว (เซลล์วันที่ของ Excel อ่านจากค่าจริง ไม่ขึ้นกับรูปแบบการแสดงผล)`,
+        `(${dateMeta.textDateCells} แถว) — ระบบอ่านวันที่ตามที่แสดงในเซลล์ทั้งสองแบบ`,
+    });
+  }
+
+  // 5) เซลล์วันที่ของ Excel ที่ "ค่าจริง" ไม่ตรงกับที่แสดง (เช่น แสดง 4/2/26 แต่ Excel เก็บเป็น 2 เม.ย.)
+  //    = ไฟล์ถูกพิมพ์ในเครื่องที่ตั้งวันที่แบบอเมริกัน → แจ้งให้รู้ ระบบใช้วันที่ตามที่แสดง
+  const realByRow = dateMeta.realByRow || new Map();
+  let mismatch = 0;
+  let example = null;
+  rows.forEach((row, i) => {
+    const real = realByRow.get(row.__rowNum__);
+    const shown = parsed[i].date;
+    if (real && shown && real !== shown) {
+      mismatch++;
+      if (!example) example = { raw: rawDates[i], shown, real };
+    }
+  });
+  if (mismatch > 0) {
+    notes.push({
+      level: 'info',
+      text: `Excel เก็บค่าวันที่ของ ${mismatch} เซลล์ไม่ตรงกับที่แสดง (เช่น แสดง "${example.raw}" แต่ค่าที่ Excel เก็บคือ ` +
+        `${fmtDateTh(example.real)}) — มักเกิดจากพิมพ์ในเครื่องที่ตั้งวันที่แบบอเมริกัน ระบบใช้วันที่ตามที่แสดงในเซลล์ ` +
+        `(${fmtDateTh(example.shown)}) ถ้าไม่ถูกต้องให้แก้ไฟล์`,
     });
   }
 
@@ -442,10 +468,10 @@ const readRowsFromFile = (filePath, originalName) => {
   const sheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[sheetName];
 
-  // [วันที่ทน] เซลล์ "วันที่" ที่เป็นวันที่จริงของ Excel (ชนิดตัวเลข) → ใช้ค่าจริงของเซลล์แปลงเป็น YYYY-MM-DD
-  //   เดิมใช้ตัวหนังสือที่แสดงในเซลล์ ซึ่งขึ้นกับการตั้งค่าเครื่อง (ไทย = 1/2/2026, อเมริกัน = 2/1/2026)
-  //   → ไฟล์เดียวกันเปิดคนละเครื่อง วันที่อาจสลับวัน/เดือนได้ ตอนนี้ไม่ขึ้นกับการแสดงผลแล้ว
-  const dateMeta = { excelDateCells: 0, textDateCells: 0 };
+  // [วันที่ทน] นับเซลล์ "วันที่" ว่าเป็นวันที่ของ Excel (ชนิดตัวเลข) หรือข้อความ + จำค่าจริงของเซลล์ไว้เทียบ
+  //   ⚠️ ระบบยังอ่านวันที่ "ตามที่แสดงในเซลล์" (ไม่ใช้ค่าจริง) — เหตุผลอยู่ที่หัวข้อ "แปลงวันที่" ด้านบน
+  //   realByRow: เลขแถวใน sheet (= __rowNum__ ของ sheet_to_json) → 'YYYY-MM-DD' ตามค่าจริง
+  const dateMeta = { excelDateCells: 0, textDateCells: 0, realByRow: new Map() };
   if (ext !== 'csv' && sheet && sheet['!ref']) {
     const range = xlsx.utils.decode_range(sheet['!ref']);
     const headerRow = range.s.r;
@@ -461,7 +487,7 @@ const readRowsFromFile = (filePath, originalName) => {
         if (!cell || cell.v === undefined || cell.v === null || String(cell.v).trim() === '') continue;
         const iso = cell.t === 'n' ? serialToIso(cell.v, date1904) : null;
         if (iso) {
-          cell.w = iso;   // sheet_to_json (raw:false) จะอ่านค่านี้แทนตัวหนังสือที่แสดง
+          dateMeta.realByRow.set(r, iso);
           dateMeta.excelDateCells++;
         } else {
           dateMeta.textDateCells++;
