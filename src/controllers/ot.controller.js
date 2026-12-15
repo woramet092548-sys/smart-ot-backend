@@ -17,6 +17,12 @@ const createSchema = Joi.object({
 // ใช้ค่านี้ค่าเดียวทั่วทั้งระบบ
 const HR_CANCEL_STATUS = 'ยกเลิกโดย HR';
 
+// [สรุปรายเดือน] HR ยกเลิกรายวันได้ "เฉพาะรายการที่ยังไม่ได้ส่งอนุมัติ" (ผู้ใช้เลือก 15 ธ.ค. 69)
+//   = 'รอยืนยัน' + ชื่อเก่าที่ยังหมายถึง "ก่อนยืนยัน" (ชุดเดียวกับ CONFIRMABLE_STATUSES ใน approval.controller.js)
+//   รายการที่ยืนยัน/อยู่ระหว่างอนุมัติ/อนุมัติแล้ว → ต้องให้ผู้อนุมัติตีกลับจนเป็น 'รอยืนยัน' ก่อน
+//   (กันยอดเงินเปลี่ยนเองหลังหัวหน้า/การเงิน/ผอ. ดูไปแล้ว)
+const CANCELLABLE_STATUSES = ['รอยืนยัน', 'รออนุมัติ', 'รอดำเนินการ', 'pending'];
+
 // ============================================
 // 1. ดูรายการ OT ของพนักงาน
 // ============================================
@@ -322,15 +328,21 @@ export const listAllRecords = async (req, res) => {
       params.push(status);
     }
 
+    // [สรุปรายเดือน] เพิ่ม 2 คอลัมน์ (หน้าเดิมที่เรียกเส้นนี้ไม่กระทบ):
+    //   work_date   = วันที่แบบข้อความ 'YYYY-MM-DD' (กันวันที่เลื่อนตามโซนเวลาของเซิร์ฟเวอร์)
+    //   has_account = 1 ถ้ารหัสพนักงานนี้มีบัญชีในระบบแล้ว (0 = ยังไม่มีบัญชี จึงยังกดยืนยันไม่ได้)
     const rows = await query(
       `SELECT
           r.id, r.empId,
           COALESCE(u.fullname, r.fullname) AS fullname,
-          r.date_work, r.time_start, r.time_end,
+          r.date_work,
+          DATE_FORMAT(r.date_work, '%Y-%m-%d') AS work_date,
+          r.time_start, r.time_end,
           r.type, r.hours, r.rate, r.total,
           r.location, r.status,
           r.approver_id, r.approved_at,
-          a.fullname AS approver_name
+          a.fullname AS approver_name,
+          (u.id IS NOT NULL) AS has_account
         FROM ot_records r
         LEFT JOIN users u ON r.empId = u.empId
         LEFT JOIN users a ON r.approver_id = a.id
@@ -342,6 +354,34 @@ export const listAllRecords = async (req, res) => {
     res.json(rows);
   } catch (err) {
     console.error("Error in listAllRecords:", err);
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// [สรุปรายเดือน] รายการเดือนที่มีข้อมูล OT ในระบบ (ใหม่ไปเก่า)
+//   GET /api/ot-records/months → [{ year, month, people, records, ot_days, total_hours, total_amount }]
+//   ใช้ทำ dropdown เลือกเดือน + เปิดหน้ามาที่ "เดือนล่าสุดที่มีข้อมูล" (ไม่ต้องกดย้อนเดือนเอง)
+//   ยอด OT/เงิน ไม่นับรายการที่ HR ยกเลิก
+export const listRecordMonths = async (req, res) => {
+  try {
+    const rows = await query(
+      `SELECT
+          YEAR(date_work)  AS year,
+          MONTH(date_work) AS month,
+          COUNT(DISTINCT empId) AS people,
+          COUNT(*)              AS records,
+          SUM(CASE WHEN status <> ? AND hours > 0 THEN 1 ELSE 0 END)     AS ot_days,
+          SUM(CASE WHEN status <> ? THEN hours ELSE 0 END)               AS total_hours,
+          SUM(CASE WHEN status <> ? THEN total ELSE 0 END)               AS total_amount
+        FROM ot_records
+        WHERE date_work IS NOT NULL
+        GROUP BY YEAR(date_work), MONTH(date_work)
+        ORDER BY year DESC, month DESC`,
+      [HR_CANCEL_STATUS, HR_CANCEL_STATUS, HR_CANCEL_STATUS]
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error("Error in listRecordMonths:", err);
     res.status(500).json({ message: err.message });
   }
 };
@@ -368,24 +408,39 @@ export const cancelByHr = async (req, res) => {
       return res.status(400).json({ message: "รายการนี้ถูกยกเลิกอยู่แล้ว" });
     }
 
+    // [สรุปรายเดือน] ยกเลิกได้เฉพาะรายการที่ยังไม่ส่งอนุมัติ (เดิมยกเลิกได้ทุกสถานะ รวม 'อนุมัติ')
+    if (!CANCELLABLE_STATUSES.includes(rows[0].status)) {
+      return res.status(400).json({
+        message: `ยกเลิกไม่ได้ — รายการนี้อยู่สถานะ "${rows[0].status}" (ส่งอนุมัติแล้ว) ` +
+          `ต้องให้ผู้อนุมัติตีกลับจนเป็น "รอยืนยัน" ก่อน จึงจะยกเลิกได้`
+      });
+    }
+
+    // [สรุปรายเดือน] ใส่เงื่อนไขสถานะใน UPDATE ด้วย กันกรณีมีคนกดยืนยัน/อนุมัติพร้อมกันพอดี
+    const statusPh = CANCELLABLE_STATUSES.map(() => "?").join(",");
+
     // ถ้ามี reason ให้ append เข้าไปใน location (ภาระงาน) เพื่อเป็น log
+    let result;
     if (reason && reason.trim()) {
-      await query(
+      result = await query(
         `UPDATE ot_records
           SET status = ?, approver_id = ?, approved_at = NOW(),
               is_manual_override = 1,
               location = CONCAT(IFNULL(location, ''), ' [HR ยกเลิก: ', ?, ']')
-          WHERE id = ?`,
-        [HR_CANCEL_STATUS, req.user.id, reason.trim(), id]
+          WHERE id = ? AND status IN (${statusPh})`,
+        [HR_CANCEL_STATUS, req.user.id, reason.trim(), id, ...CANCELLABLE_STATUSES]
       );
     } else {
-      await query(
+      result = await query(
         `UPDATE ot_records
           SET status = ?, approver_id = ?, approved_at = NOW(),
               is_manual_override = 1
-          WHERE id = ?`,
-        [HR_CANCEL_STATUS, req.user.id, id]
+          WHERE id = ? AND status IN (${statusPh})`,
+        [HR_CANCEL_STATUS, req.user.id, id, ...CANCELLABLE_STATUSES]
       );
+    }
+    if (result.affectedRows === 0) {
+      return res.status(409).json({ message: "สถานะของรายการเพิ่งเปลี่ยน กรุณากดรีเฟรชแล้วลองใหม่" });
     }
 
     res.json({
