@@ -413,18 +413,107 @@ const readRowsFromFile = (filePath, originalName) => {
 };
 
 // ─────────────────────────────────────────────────────────────
-// GET /api/upload/history
-// [ประวัติ] เพิ่ม people (จำนวนคน) + work_months (เดือนของข้อมูลงาน 'YYYY-MM,YYYY-MM')
-//   ใช้ทำไทม์ไลน์ประวัติการนำเข้า + ปุ่มไปหน้าสรุปเดือนนั้น (ไม่ต้องเพิ่มตาราง)
-// [ประวัติ] วัน-เวลานำเข้าแสดงเป็นเวลาไทย (+07:00) เสมอ — ฐานข้อมูลบนคลาวด์มักตั้งเวลาเป็น UTC
-//   (ช้ากว่าไทย 7 ชม.) ถ้าแปลงไม่ได้ (ได้ NULL) ใช้เวลาเดิมของฐานข้อมูล
+// [บันทึกการนำเข้า] ตาราง import_logs — 1 แถว = กดนำเข้า 1 ครั้ง (migrations/2569-12-17_add_import_logs.sql)
+//   ถ้ายังไม่ได้รัน SQL: นำเข้าได้ตามปกติ แค่ไม่บันทึกประวัติ และหน้าประวัติใช้วิธีเดิม (จัดกลุ่มจาก ot_records)
 // ─────────────────────────────────────────────────────────────
+
+// วัน-เวลาแสดงเป็นเวลาไทย (+07:00) เสมอ — ฐานข้อมูลบนคลาวด์มักตั้งเวลาเป็น UTC (ช้ากว่าไทย 7 ชม.)
+//   ถ้าแปลงไม่ได้ (ได้ NULL) ใช้เวลาเดิมของฐานข้อมูล
 const CREATED_TH = "COALESCE(CONVERT_TZ(created_at, @@session.time_zone, '+07:00'), created_at)";
 
+// multer อ่านชื่อไฟล์เป็น latin1 → ชื่อไฟล์ภาษาไทยเพี้ยน — แปลงกลับเป็น UTF-8 ถ้าแปลงแล้วอ่านได้
+const decodeFileName = (name) => {
+  const str = String(name || '');
+  if (!/[\u0080-\u00ff]/.test(str) || /[^\u0000-\u00ff]/.test(str)) return str;
+  const utf8 = Buffer.from(str, 'latin1').toString('utf8');
+  return utf8.includes('\uFFFD') ? str : utf8;
+};
+
+// สรุปตัวเลขของการนำเข้า 1 ครั้ง — นับแบบเดียวกับหน้าผลนำเข้า (components/ImportResult.jsx)
+//   คน = รหัสในแถวที่บันทึก + แถวที่ข้าม / แถวซ้ำในไฟล์ (คนเดิม วันเดิม เวลาเข้าเดิม) นับครั้งเดียว แถวหลังทับแถวแรก
+const buildImportStats = (uploadedData, skippedRows) => {
+  const byKey = new Map();
+  const people = new Set();
+  const months = new Set();
+  for (const r of uploadedData) {
+    const emp = r['รหัสพนักงาน'];
+    people.add(emp);
+    byKey.set(`${emp}|${r['วันที่']}|${r['เวลาเข้า']}`, r);
+    if (r['วันที่']) months.add(String(r['วันที่']).substring(0, 7));
+  }
+  for (const sk of skippedRows) if (sk.empId) people.add(sk.empId);
+  let otDays = 0;
+  let hours = 0;
+  let amount = 0;
+  for (const r of byKey.values()) {
+    const h = Number(r['ชั่วโมง'] || 0);
+    if (h > 0) otDays++;
+    hours += h;
+    amount += Number(r['ยอดเงิน'] || 0);
+  }
+  return {
+    people: people.size,
+    otDays,
+    hours: Math.round(hours * 100) / 100,
+    amount: Math.round(amount * 100) / 100,
+    workMonths: [...months].sort().join(','),
+  };
+};
+
+// บันทึก 1 แถวลง import_logs — พลาดก็ไม่ทำให้การนำเข้าล้ม (ข้อมูล OT บันทึกไปแล้ว)
+const writeImportLog = async (log) => {
+  try {
+    await pool.query(
+      `INSERT INTO import_logs
+        (file_name, imported_by, imported_by_name, total_rows, saved, inserted, updated, unchanged,
+         needs_check, skipped_rule, no_scan, missing_codes, people, ot_days, total_hours, total_amount, work_months)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        log.fileName, log.importedBy, log.importedByName, log.totalRows, log.saved, log.inserted, log.updated,
+        log.unchanged, log.needsCheck, log.skippedRule, log.noScan, log.missingCodes, log.people, log.otDays,
+        log.hours, log.amount, log.workMonths || null,
+      ]
+    );
+  } catch (err) {
+    if (err.code === 'ER_NO_SUCH_TABLE') {
+      console.warn('[บันทึกการนำเข้า] ยังไม่มีตาราง import_logs — รัน migrations/2569-12-17_add_import_logs.sql');
+    } else {
+      console.error('[บันทึกการนำเข้า] บันทึกไม่สำเร็จ:', err.message);
+    }
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// GET /api/upload/history — 20 ครั้งล่าสุด
+// [บันทึกการนำเข้า] อ่านจาก import_logs (source: 'log') — ยังไม่มีตาราง → วิธีเดิม (source: 'records')
+//   ทั้งสองแบบมี import_date, import_time, total_records, people, work_months, ot_count, total_hours, total_amount
+// ─────────────────────────────────────────────────────────────
 router.get('/history', auth, allowRoles('hr', 'finance', 'admin'), async (req, res) => {
   try {
-    const connection = await pool.getConnection();
-    const [rows] = await connection.query(`
+    const [logs] = await pool.query(`
+      SELECT
+        id, is_legacy,
+        DATE_FORMAT(${CREATED_TH}, '%Y-%m-%d') AS import_date,
+        DATE_FORMAT(${CREATED_TH}, '%H:%i') AS import_time,
+        file_name, imported_by, imported_by_name,
+        total_rows, saved, saved AS total_records, inserted, updated, unchanged,
+        needs_check, skipped_rule, no_scan, missing_codes,
+        people, ot_days, ot_days AS ot_count, total_hours, total_amount, work_months
+      FROM import_logs
+      ORDER BY created_at DESC, id DESC
+      LIMIT 20
+    `);
+    return res.json(logs.map((r) => ({ ...r, source: 'log', batch_key: `log-${r.id}` })));
+  } catch (err) {
+    if (err.code !== 'ER_NO_SUCH_TABLE') {
+      console.error('History Error:', err);
+      return res.status(500).json({ message: 'เกิดข้อผิดพลาดในการดึงประวัติ' });
+    }
+  }
+
+  // ยังไม่ได้รัน SQL → วิธีเดิม: จัดกลุ่มรายการใน ot_records ตามนาทีที่สร้าง
+  try {
+    const [rows] = await pool.query(`
       SELECT
         DATE_FORMAT(MIN(${CREATED_TH}), '%Y-%m-%d') AS import_date,
         DATE_FORMAT(MIN(${CREATED_TH}), '%H:%i') AS import_time,
@@ -440,8 +529,7 @@ router.get('/history', auth, allowRoles('hr', 'finance', 'admin'), async (req, r
       ORDER BY MIN(created_at) DESC
       LIMIT 20
     `);
-    connection.release();
-    res.json(rows);
+    res.json(rows.map((r) => ({ ...r, source: 'records' })));
   } catch (error) {
     console.error('History Error:', error);
     res.status(500).json({ message: 'เกิดข้อผิดพลาดในการดึงประวัติ' });
@@ -773,6 +861,25 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
       const missMsg = missingList.length > 0
         ? ` ⚠️ ไม่พบรหัสพนักงาน ${missingList.length} รหัสในระบบ (ตรวจว่ารหัสในไฟล์ถูกต้อง)`
         : '';
+
+      // [บันทึกการนำเข้า] จด 1 แถวต่อการกดนำเข้า 1 ครั้ง (นำเข้าไฟล์เดิมซ้ำก็จด) — ใช้ทำหน้าประวัติ
+      const stats = buildImportStats(uploadedData, skippedRows);
+      const errorCount = skippedRows.filter((sk) => sk.kind === 'error').length;
+      await writeImportLog({
+        fileName: decodeFileName(originalName).slice(0, 255),
+        importedBy: req.user?.empId || null,
+        importedByName: req.user?.fullname || null,
+        totalRows: rawData.length,
+        saved: insertedCount + updatedCount + unchangedCount,
+        inserted: insertedCount,
+        updated: updatedCount,
+        unchanged: unchangedCount,
+        needsCheck: skippedIncomplete + errorCount,
+        skippedRule: skippedNoPermission + skippedHrCancelled + skippedSpecialEvent + skippedLocked,
+        noScan: skippedNoScan,
+        missingCodes: missingList.length,
+        ...stats,
+      });
 
       res.json({
         message: baseMsg + scanMsg + incMsg + permMsg + hrMsg + evtMsg + lockMsg + missMsg,
