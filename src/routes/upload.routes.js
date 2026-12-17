@@ -414,16 +414,24 @@ const readRowsFromFile = (filePath, originalName) => {
 
 // ─────────────────────────────────────────────────────────────
 // GET /api/upload/history
+// [ประวัติ] เพิ่ม people (จำนวนคน) + work_months (เดือนของข้อมูลงาน 'YYYY-MM,YYYY-MM')
+//   ใช้ทำไทม์ไลน์ประวัติการนำเข้า + ปุ่มไปหน้าสรุปเดือนนั้น (ไม่ต้องเพิ่มตาราง)
+// [ประวัติ] วัน-เวลานำเข้าแสดงเป็นเวลาไทย (+07:00) เสมอ — ฐานข้อมูลบนคลาวด์มักตั้งเวลาเป็น UTC
+//   (ช้ากว่าไทย 7 ชม.) ถ้าแปลงไม่ได้ (ได้ NULL) ใช้เวลาเดิมของฐานข้อมูล
 // ─────────────────────────────────────────────────────────────
+const CREATED_TH = "COALESCE(CONVERT_TZ(created_at, @@session.time_zone, '+07:00'), created_at)";
+
 router.get('/history', auth, allowRoles('hr', 'finance', 'admin'), async (req, res) => {
   try {
     const connection = await pool.getConnection();
     const [rows] = await connection.query(`
       SELECT
-        DATE_FORMAT(MIN(created_at), '%Y-%m-%d') AS import_date,
-        DATE_FORMAT(MIN(created_at), '%H:%i') AS import_time,
-        DATE_FORMAT(MIN(created_at), '%Y-%m-%d %H:%i') AS batch_key,
+        DATE_FORMAT(MIN(${CREATED_TH}), '%Y-%m-%d') AS import_date,
+        DATE_FORMAT(MIN(${CREATED_TH}), '%H:%i') AS import_time,
+        DATE_FORMAT(MIN(${CREATED_TH}), '%Y-%m-%d %H:%i') AS batch_key,
         COUNT(*) AS total_records,
+        COUNT(DISTINCT empId) AS people,
+        GROUP_CONCAT(DISTINCT DATE_FORMAT(date_work, '%Y-%m') ORDER BY DATE_FORMAT(date_work, '%Y-%m') SEPARATOR ',') AS work_months,
         SUM(CASE WHEN hours > 0 THEN 1 ELSE 0 END) AS ot_count,
         ROUND(SUM(hours), 2) AS total_hours,
         ROUND(SUM(total), 2) AS total_amount
@@ -760,10 +768,10 @@ router.post('/', auth, allowRoles('hr', 'finance', 'admin'), upload.single('file
       const hrMsg = skippedHrCancelled > 0 ? `, ข้าม ${skippedHrCancelled} รายการ (HR เคยยกเลิก)` : '';
       const evtMsg = skippedSpecialEvent > 0 ? `, ข้าม ${skippedSpecialEvent} รายการ (ติดกิจกรรมพิเศษ)` : '';
       const lockMsg = skippedLocked > 0 ? `, ข้าม ${skippedLocked} รายการ (ยืนยัน/อนุมัติไปแล้ว)` : '';
-      // [ยังไม่มีบัญชี] เตือนรหัสที่ยังไม่มีบัญชีในระบบ (แค่แจ้ง — ระบบไม่สร้างบัญชีเอง)
+      // [ยังไม่มีบัญชี] เตือนรหัสที่ไม่พบในระบบ (แค่แจ้ง — ระบบไม่สร้างบัญชีเอง)
       const missingList = [...missingUsers.values()];
       const missMsg = missingList.length > 0
-        ? ` ⚠️ พบรหัสพนักงาน ${missingList.length} รหัสที่ยังไม่มีบัญชีในระบบ`
+        ? ` ⚠️ ไม่พบรหัสพนักงาน ${missingList.length} รหัสในระบบ (ตรวจว่ารหัสในไฟล์ถูกต้อง)`
         : '';
 
       res.json({
