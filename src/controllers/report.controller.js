@@ -1,5 +1,6 @@
 // [ฟอร์มราชการ] ใบลงเวลา — สร้างด้วย pdfmake ตามฟอร์มจริงของอาจารย์ (+ รูปลายเซ็น)
 import { buildDatetimeReport, loadSignatureImage } from "../services/pdf-form.service.js";
+import { ensureHolidaysLoaded } from "../services/holiday.service.js";   // [ปฏิทิน HR]
 // [ฟอร์มราชการ] ใบขวาง (หลักฐานการเบิกจ่าย) — pdfmake แนวนอน
 import { buildPaymentForm } from "../services/payment-form.service.js";
 // [แก้ pdfkit → pdf-lib] service สร้างรายงานสรุปด้วย pdf-lib + ฟอนต์ไทย
@@ -194,6 +195,7 @@ export const generateDatetimeForm = async (req, res) => {
     // รูปลายเซ็น (ถ้าพนักงานยังไม่อัปโหลด → null → ช่องลายมือชื่อเว้นว่าง)
     const signature = loadSignatureImage(userRows[0]?.signature_path);
 
+    await ensureHolidaysLoaded();   // [ปฏิทิน HR] ใบลงเวลาใช้วันหยุดจากปฏิทิน HR
     const pdfBytes = await buildDatetimeReport({ fullname, month, year, records, signature });
 
     res.setHeader('Content-Type', 'application/pdf');

@@ -12,7 +12,8 @@ import { createRequire } from 'module';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { isAnyHoliday, isPublicHoliday } from '../config/holidays.js';
+// [ปฏิทิน HR] วันหยุดมาจากตาราง org_holidays (ผู้เรียกต้อง await ensureHolidaysLoaded() ก่อน — report.controller ทำแล้ว)
+import { isAnyHoliday, isPublicHoliday } from './holiday.service.js';
 
 const require = createRequire(import.meta.url);
 const PdfPrinter = require('pdfmake');
